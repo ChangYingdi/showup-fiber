@@ -35,15 +35,15 @@
 <body>
 <header>
   <div class="logo">ShowUp</div>
-  <div class="pill">Fiber hold invoice demo · testnet design</div>
+  <div class="pill" id="mode-pill">Fiber hold invoice</div>
 </header>
 <main>
   <section class="hero">
     <div>
       <p>FOR BARBERS, NAIL ARTISTS, TATTOOISTS &amp; TRAINERS</p>
       <h1>A no-show becomes a <span class="accent">paid empty chair.</span></h1>
-      <p>Customers lock a small deposit when they book. Shop confirms check-in and it releases
-      automatically. Never show up, and only then does the shop get paid.</p>
+      <p>Customers lock a small deposit when they book. Shop confirms check-in and the deposit releases.
+      Never show up, and the shop gets paid after the grace period.</p>
     </div>
     <div class="card">
       <h2 id="slot-title">Fade Room</h2>
@@ -64,14 +64,15 @@
       </div>
       <label>Shop code (shown in the shop; type it on arrival)
         <input id="shopcode" autocomplete="off" placeholder="in-shop code"></label>
-      <label>Role token (loopback demo fills this automatically; live mode: paste your shop/customer/operator token)
-        <input id="token" type="password" autocomplete="off" placeholder="role token"></label>
+      <label>Customer token<input id="token-customer" type="password" autocomplete="off" placeholder="customer token"></label>
+      <label>Shop token<input id="token-shop" type="password" autocomplete="off" placeholder="shop token"></label>
+      <label>Operator token<input id="token-operator" type="password" autocomplete="off" placeholder="operator token"></label>
+      <p class="muted">Loopback demo fills all three automatically. Live mode: each
+      action uses its own role token — one token cannot act for another role.</p>
+      <div class="actions"><button id="refresh" class="ghost">Refresh state</button></div>
       <p class="muted" id="note" aria-live="polite"></p>
-      <p class="muted">The preimage is generated and held by the server; this page
-      never sees it. Demo clock: arrival, check-in and no-show actions jump to the
-      appointment time so the full flow can be tried in seconds. The state machine
-      and its time guards are the real ones; payment runs on the labelled demo
-      adapter until the two-node testnet proof lands.</p>
+      <p class="muted" id="mode-note">The preimage is generated and held by the server;
+      this page never sees it.</p>
     </div>
   </section>
 
@@ -114,7 +115,7 @@ let demoShopCode = null;
 let busy = false;
 
 async function api(action, role, body = {}) {
-  const token = demoTokens?.[role] ?? $('token').value.trim();
+  const token = demoTokens?.[role] ?? $(`token-${role}`).value.trim();
   const response = await fetch(`/api/${action}`, {
     method: action === 'state' ? 'GET' : 'POST',
     headers: {
@@ -132,7 +133,19 @@ function render(message) {
   const booking = view?.booking;
   if (!booking) return;
   $('slot-title').textContent =
-    `Fade Room · ${new Date(booking.slot).toLocaleDateString(undefined, { weekday: 'short' })} 10:00`;
+    `${booking.shop} · ${booking.service} · ${new Date(booking.slot).toLocaleString(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' })}`;
+  $('deposit-label').textContent = view.mode === 'live' && view.currency === 'Fibb'
+    ? `${booking.depositCkb} CKB (mainnet, real money)`
+    : view.mode === 'live'
+      ? `${booking.depositCkb} testnet CKB (no USD value)`
+      : `${booking.depositCkb} demo CKB (no real payment)`;
+  $('mode-pill').textContent = view.mode === 'live'
+    ? `Fiber hold invoice · live ${view.currency}`
+    : 'Fiber hold invoice demo · testnet design';
+  $('mode-note').textContent = view.mode === 'live'
+    ? 'Live mode: pay the invoice address from your own wallet; the server verifies Received before locking. The preimage stays server-side until settlement.'
+    : 'Demo mode: payment runs on the labelled demo adapter and the demo clock jumps to the appointment time. The state machine and time guards are the real ones; no real money moves.';
+  if (view.bookingShopCode) $('shopcode').value = view.bookingShopCode;
   $('state').textContent = {
     Open: 'Open — not booked yet', Received: 'Deposit locked',
     Released: 'Released to customer', Settled: 'Settled to shop',
@@ -172,8 +185,10 @@ async function act(action, role, body, message) {
   try {
     view = await api(action, role, body());
     render(message);
+    return true;
   } catch (error) {
     render(error.message);
+    return false;
   } finally {
     busy = false;
     render();
@@ -186,8 +201,9 @@ $('lock').onclick = async () => {
   // Create invoice -> customer pays from their own wallet (demo-pay only
   // simulates that external payment in demo mode) -> server verifies
   // Received before locking.
-  await act('lock', 'customer', () => ({}), 'Invoice created — pay it from your wallet.');
-  if (view?.mode === 'demo') await act('demo-pay', 'customer', () => ({}), 'Demo payment simulated.');
+  if (!await act('lock', 'customer', () => ({}), 'Invoice created — pay it from your wallet.')) return;
+  if (view?.mode === 'demo'
+    && !await act('demo-pay', 'customer', () => ({}), 'Demo payment simulated.')) return;
   await act('confirm-lock', 'customer', () => ({}),
     'Deposit locked in the hold invoice. Neither side can move it alone.');
 };
@@ -212,6 +228,7 @@ $('resolve').onclick = () => act('resolve', 'operator',
   () => ({ demoNow: slotMs() + 2 * 3600_000, winner: 'customer' }),
   'Operator resolved for the customer. Invoice cancelled, deposit released.');
 $('reset').onclick = () => act('reset', 'operator', () => ({}), 'Demo reset.');
+$('refresh').onclick = () => act('state', 'customer', () => ({}), 'State refreshed.');
 
 function calculate() {
   try {
@@ -240,11 +257,10 @@ document.querySelectorAll('#bookings,#ticket,#rate').forEach((input) => { input.
       demoTokens = demo.tokens;
       demoShopCode = demo.shopCode;
       $('shopcode').value = demoShopCode;
+      for (const role of ['customer', 'shop', 'operator']) $(`token-${role}`).value = demo.tokens[role];
     }
-    view = demo ? await api('reset', 'operator', {}) : await api('state', 'customer');
-    if (view?.currency === 'Fibb') {
-      $('deposit-label').textContent = '20 CKB (mainnet, real money)';
-    }
+    view = await api('state', demo ? 'operator' : 'customer').catch(() => null);
+    if (demo && !view?.booking) view = await api('reset', 'operator', {});
     render(demo
       ? 'Loopback demo: ephemeral role tokens issued by the server; preimage stays server-side.'
       : 'Live mode: paste a role token, then book.');

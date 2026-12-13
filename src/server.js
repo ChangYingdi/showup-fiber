@@ -46,27 +46,44 @@ export function configFromEnv(env = process.env) {
     throw new Error('non-loopback bind requires TLS termination (set SHOWUP_TLS_TERMINATED=1 behind a TLS proxy)');
   }
   const demoLocal = mode === 'demo' && isLoopback(host);
+  if (!['Fibt', 'Fibb', 'Fibd'].includes(env.SHOWUP_CURRENCY ?? 'Fibt')) {
+    throw new Error('SHOWUP_CURRENCY must be Fibt, Fibb or Fibd');
+  }
+  for (const role of ROLES) {
+    if (tokens[role] && tokens[role].length < 20) {
+      throw new Error(`SHOWUP_${role.toUpperCase()}_TOKEN must be 20+ chars`);
+    }
+  }
+  const provided = Object.values(tokens).filter(Boolean);
+  if (new Set(provided).size !== provided.length) throw new Error('role tokens must be distinct');
+  if (shopCode && shopCode.length < 8) throw new Error('SHOWUP_SHOP_CODE must be 8+ chars');
   if (!demoLocal) {
     for (const role of ROLES) {
-      if (!tokens[role] || tokens[role].length < 16) {
-        throw new Error(`SHOWUP_${role.toUpperCase()}_TOKEN (16+ chars) required outside loopback demo`);
+      if (!tokens[role] || tokens[role].length < 20) {
+        throw new Error(`SHOWUP_${role.toUpperCase()}_TOKEN (20+ chars) required outside loopback demo`);
       }
     }
     if (new Set(Object.values(tokens)).size !== ROLES.length) {
       throw new Error('role tokens must be distinct');
     }
-    if (!shopCode || shopCode.length < 6) throw new Error('SHOWUP_SHOP_CODE (6+ chars) required');
+    if (!shopCode || shopCode.length < 8) throw new Error('SHOWUP_SHOP_CODE (8+ chars) required');
     if (!stateFile) throw new Error('SHOWUP_STATE_FILE required so the preimage survives restarts');
   }
   if (mode === 'live' && !env.SHOWUP_SHOP_RPC) {
     throw new Error('SHOWUP_SHOP_RPC required in live mode (customers pay from their own wallets)');
   }
+  if (env.SHOWUP_CUSTOMER_RPC || env.SHOWUP_CUSTOMER_RPC_TOKEN) {
+    throw new Error('SHOWUP_CUSTOMER_RPC is not used: the server never pays for the customer');
+  }
+  const currency = env.SHOWUP_CURRENCY ?? 'Fibt';
+  if (currency === 'Fibb' && env.SHOWUP_ALLOW_MAINNET !== '1') {
+    throw new Error('Fibb is mainnet real money: set SHOWUP_ALLOW_MAINNET=1 to confirm');
+  }
   return {
     mode, host, port, tokens, shopCode, stateFile, demoLocal,
-    shopRpc: env.SHOWUP_SHOP_RPC, customerRpc: env.SHOWUP_SHOP_RPC,
+    shopRpc: env.SHOWUP_SHOP_RPC,
     shopRpcToken: env.SHOWUP_SHOP_RPC_TOKEN ?? null,
-    customerRpcToken: env.SHOWUP_CUSTOMER_RPC_TOKEN ?? null,
-    currency: env.SHOWUP_CURRENCY ?? 'Fibt',
+    currency,
   };
 }
 
@@ -80,8 +97,7 @@ function tokenMatches(given, expected) {
 export function createShowUpServer(config) {
   const adapter = config.mode === 'live'
     ? new LiveFiberAdapter({
-      shopRpc: config.shopRpc, customerRpc: config.customerRpc,
-      shopAuthToken: config.shopRpcToken, customerAuthToken: config.customerRpcToken,
+      shopRpc: config.shopRpc, shopAuthToken: config.shopRpcToken,
       currency: config.currency,
     })
     : new DemoFiberAdapter();
@@ -93,8 +109,37 @@ export function createShowUpServer(config) {
 
   if (config.stateFile) {
     const resolved = path.resolve(config.stateFile);
-    if (resolved === root || resolved.startsWith(root + path.sep)) {
+    const realRoot = fs.realpathSync(root);
+    const parent = path.dirname(resolved);
+    if (!fs.existsSync(parent)) throw new Error('SHOWUP_STATE_FILE directory does not exist');
+    fs.accessSync(parent, fs.constants.W_OK);
+    const realParent = fs.realpathSync(parent);
+    const realTarget = fs.existsSync(resolved)
+      ? fs.realpathSync(resolved) : path.join(realParent, path.basename(resolved));
+    if (realTarget === realRoot || realTarget.startsWith(realRoot + path.sep)) {
       throw new Error('SHOWUP_STATE_FILE must not live inside the static root');
+    }
+  }
+  if (config.stateFile) {
+    const lockFile = `${config.stateFile}.lock`;
+    try {
+      const fd = fs.openSync(lockFile, 'wx', 0o600);
+      fs.writeFileSync(fd, String(process.pid));
+      fs.closeSync(fd);
+      process.once('exit', () => { try { fs.unlinkSync(lockFile); } catch { /* gone */ } });
+    } catch {
+      let holder = null;
+      try { holder = Number(fs.readFileSync(lockFile, 'utf8')); } catch { /* unreadable */ }
+      let alive = false;
+      if (holder && holder !== process.pid) {
+        try { process.kill(holder, 0); alive = true; } catch { alive = false; }
+      }
+      if (alive) throw new Error(`state file locked by pid ${holder}: single-process only`);
+      try { fs.unlinkSync(lockFile); } catch { /* stale lock */ }
+      const fd = fs.openSync(lockFile, 'wx', 0o600);
+      fs.writeFileSync(fd, String(process.pid));
+      fs.closeSync(fd);
+      process.once('exit', () => { try { fs.unlinkSync(lockFile); } catch { /* gone */ } });
     }
   }
   let record = null;
@@ -103,9 +148,17 @@ export function createShowUpServer(config) {
       throw new Error('state file permissions too open (must be 0600)');
     }
     record = JSON.parse(fs.readFileSync(config.stateFile, 'utf8'));
-    if (!record?.booking?.state || !record?.preimageHex || !record?.paymentHash) {
-      throw new Error('state file corrupt: booking/preimage/hash missing');
-    }
+    const b = record?.booking;
+    const valid = b && Object.values(core.STATES).includes(b.state)
+      && typeof b.id === 'string' && typeof b.shopCode === 'string' && b.shopCode.length >= 6
+      && Number.isFinite(b.depositCkb) && b.depositCkb > 0
+      && [b.slot, b.graceUntil, b.disputeUntil, b.expiry].every((t) => Number.isFinite(Date.parse(t)))
+      && Array.isArray(b.events)
+      && /^[0-9a-f]{64}$/.test(record.preimageHex ?? '') && !/^0+$/.test(record.preimageHex)
+      && /^[0-9a-f]{64}$/.test(record.paymentHash ?? '')
+      && (record.invoice === null
+        || ['Open', 'Received', 'Paid', 'Cancelled', 'Expired'].includes(record.invoice?.status));
+    if (!valid) throw new Error('state file corrupt: booking/preimage/hash/invoice invalid');
     const digest = crypto.createHash('sha256')
       .update(Buffer.from(record.preimageHex, 'hex')).digest('hex');
     if (digest !== record.paymentHash.replace(/^0x/, '')) {
@@ -115,29 +168,45 @@ export function createShowUpServer(config) {
   function persist() {
     if (!config.stateFile) return;
     const tmp = `${config.stateFile}.tmp-${crypto.randomBytes(6).toString('hex')}`;
-    const fd = fs.openSync(tmp, 'wx', 0o600);
     try {
-      fs.writeFileSync(fd, JSON.stringify(record));
-      fs.fsyncSync(fd);
-    } finally { fs.closeSync(fd); }
-    fs.renameSync(tmp, config.stateFile);
+      const fd = fs.openSync(tmp, 'wx', 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify(record));
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
+      fs.renameSync(tmp, config.stateFile);
+    } catch (error) {
+      try { fs.unlinkSync(tmp); } catch { /* already renamed or never created */ }
+      throw error;
+    }
     const dirFd = fs.openSync(path.dirname(path.resolve(config.stateFile)), 'r');
     try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
   }
 
   let queue = Promise.resolve();
+  let pending = 0;
   const serialize = (fn) => {
-    const run = queue.then(fn, fn);
+    if (pending >= 64) return Promise.reject(new Error('server busy: action queue full'));
+    pending += 1;
+    const run = queue.then(fn, fn).finally(() => { pending -= 1; });
     queue = run.catch(() => {});
     return run;
   };
+  const roleHits = { shop: [], customer: [], operator: [] };
+  function rateLimit(role) {
+    const realNow = Date.now();
+    roleHits[role] = roleHits[role].filter((at) => realNow - at < 60_000);
+    if (roleHits[role].length >= 120) throw new Error('rate limit: too many actions this minute');
+    roleHits[role].push(realNow);
+  }
   let arrivalFailures = [];
 
   function publicView(role) {
     if (!record) return { mode: config.mode, currency: config.currency, role, booking: null, invoice: null };
-    const { shopCode: _hidden, ...booking } = record.booking;
+    const { shopCode: bookingShopCode, ...booking } = record.booking;
     return {
       mode: config.mode, currency: config.currency, role, booking,
+      ...(role === 'customer' ? {} : { bookingShopCode }),
       invoice: record.invoice
         ? { status: record.invoice.status, invoice: record.invoice.invoiceAddress ?? record.invoice.invoice }
         : null,
@@ -153,7 +222,8 @@ export function createShowUpServer(config) {
       booking: core.createBooking({
         id: `booking-${crypto.randomBytes(6).toString('hex')}`,
         shop: 'Fade Room', service: 'Haircut',
-        slot: slot.toISOString(), depositCkb: 20, shopCode, now,
+        slot: slot.toISOString(), depositCkb: 20,
+        shopCode: `${shopCode}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`, now,
       }),
       preimageHex: preimage.toString('hex'),
       paymentHash: await sha256Hex(preimage),
@@ -167,30 +237,97 @@ export function createShowUpServer(config) {
     const clone = structuredClone(record.booking);
     fn(clone);
   }
+  // Persist the invoice's new status the moment the adapter confirms it,
+  // before the booking moves: a crash in between then reconciles from
+  // disk instead of resurrecting a stale money state.
+  function commitInvoice(invoice) {
+    record.invoice = invoice;
+    persist();
+    return invoice;
+  }
+  async function refreshInvoice() {
+    if (!record.invoice || config.mode !== 'live') return record.invoice;
+    const invoice = await adapter.getInvoice(record.paymentHash);
+    adapter.assertInvoice(invoice, {
+      paymentHash: record.paymentHash, amountCkb: record.booking.depositCkb,
+      statuses: ['Open', 'Received', 'Paid', 'Cancelled', 'Expired'],
+    });
+    return commitInvoice({
+      ...invoice, invoiceAddress: record.invoice.invoiceAddress, status: invoice.status,
+    });
+  }
+
+  // A paid invoice must lock even if the customer never calls confirm-lock:
+  // evidence comes from get_invoice, not from the payer's cooperation.
+  async function ensureLocked(now) {
+    if (!record.invoice || record.booking.state !== 'Open') return;
+    await refreshInvoice();
+    if (record.invoice.status === 'Received' && now < Date.parse(record.booking.expiry)) {
+      core.lockDeposit(record.booking, {
+        paymentHash: record.paymentHash,
+        amountCkb: record.booking.depositCkb, status: 'Received',
+      }, now);
+      persist();
+    }
+  }
 
   const actions = {
     async lock(now) {
       // Creates the hold invoice and returns its address. The customer pays
       // from their own wallet; the server never sends payment.
-      if (record.booking.state === 'Received') return;
+      if (record.booking.state === 'Received') {
+        await refreshInvoice();
+        if (['Paid', 'Cancelled', 'Expired'].includes(record.invoice?.status)) {
+          throw new Error(`invoice is ${record.invoice.status}: operator must reconcile`);
+        }
+        return;
+      }
       trial((b) => core.lockDeposit(b, {
         paymentHash: record.paymentHash, amountCkb: b.depositCkb, status: 'Received',
       }, now));
+      if (record.invoice) await refreshInvoice();
+      if (record.invoice && ['Expired', 'Cancelled'].includes(record.invoice.status)) {
+        // Dead invoice (unpaid past expiry / cancelled): rotate to a fresh
+        // preimage+hash so the customer is not stuck paying a dead address.
+        record.archivedPreimages = [...(record.archivedPreimages ?? []), {
+          preimageHex: record.preimageHex, paymentHash: record.paymentHash,
+          invoiceStatus: record.invoice.status,
+        }];
+        const preimage = crypto.randomBytes(32);
+        record.preimageHex = preimage.toString('hex');
+        record.paymentHash = await sha256Hex(preimage);
+        record.invoice = null;
+        persist();
+      }
       if (!record.invoice) {
         const expirySeconds = Math.ceil((Date.parse(record.booking.expiry) - now) / 1000);
-        record.invoice = await adapter.createHoldInvoice({
-          amountCkb: record.booking.depositCkb,
-          paymentHash: record.paymentHash, expirySeconds,
-        });
-        persist();
+        try {
+          commitInvoice(await adapter.createHoldInvoice({
+            amountCkb: record.booking.depositCkb,
+            paymentHash: record.paymentHash, expirySeconds,
+            description: `ShowUp deposit ${record.booking.id}`,
+          }));
+        } catch (error) {
+          // Crash after node created the invoice but before persist: adopt
+          // the existing invoice for this hash instead of wedging on dup.
+          if (config.mode !== 'live') throw error;
+          const existing = await adapter.getInvoice(record.paymentHash).catch(() => null);
+          if (!existing) throw error;
+          adapter.assertInvoice(existing, {
+            paymentHash: record.paymentHash, amountCkb: record.booking.depositCkb,
+            statuses: ['Open', 'Received'],
+          });
+          const address = existing.invoice_address ?? existing.invoice;
+          if (typeof address !== 'string') throw error;
+          commitInvoice({ ...existing, invoiceAddress: address, status: existing.status });
+        }
       }
     },
     async 'demo-pay'(now) {
       if (config.mode !== 'demo') throw new Error('demo-pay exists only in demo mode');
       if (!record.invoice) throw new Error('create the invoice first (lock)');
       if (record.invoice.status === 'Open') {
-        record.invoice = await adapter.payHoldInvoice(record.invoice);
-        persist();
+        commitInvoice(await adapter.payHoldInvoice(record.invoice, now));
       }
     },
     async 'confirm-lock'(now) {
@@ -199,7 +336,7 @@ export function createShowUpServer(config) {
           const invoice = await adapter.getInvoice(record.paymentHash);
           adapter.assertInvoice(invoice, {
             paymentHash: record.paymentHash,
-            amountCkb: record.booking.depositCkb, statuses: ['Received', 'Paid', 'Cancelled'],
+            amountCkb: record.booking.depositCkb, statuses: ['Received'],
           });
         }
         return;
@@ -211,7 +348,7 @@ export function createShowUpServer(config) {
           paymentHash: record.paymentHash,
           amountCkb: record.booking.depositCkb, statuses: ['Received'],
         });
-        record.invoice = { ...invoice, invoiceAddress: record.invoice.invoiceAddress, status: 'Received' };
+        commitInvoice({ ...invoice, invoiceAddress: record.invoice.invoiceAddress, status: 'Received' });
       }
       if (record.invoice.status !== 'Received') {
         throw new Error(`invoice is ${record.invoice.status}, not Received — pay the invoice address first`);
@@ -222,79 +359,109 @@ export function createShowUpServer(config) {
       }, now);
     },
     async arrive(now, body, actor) {
-      arrivalFailures = arrivalFailures.filter((at) => now - at < 10 * 60_000);
-      if (arrivalFailures.length >= 5) throw new Error('too many failed shop-code attempts, retry in 10 minutes');
+      await ensureLocked(now);
+      // Wrong guesses get progressively delayed, but the correct code is
+      // never locked out: a hard lockout would let anyone kill the arrival
+      // proof inside the 15-minute grace window.
       try {
-        core.markArrival(record.booking, now, actor, body.shopCode);
-        arrivalFailures = [];
+        trial((b) => core.markArrival(b, now, actor, body.shopCode));
       } catch (error) {
-        if (/shop code/.test(error.message)) arrivalFailures.push(now);
+        if (/shop code/.test(error.message)) {
+          const realNow = Date.now();
+          arrivalFailures = arrivalFailures.filter((at) => realNow - at < 10 * 60_000);
+          arrivalFailures.push(realNow);
+          await new Promise((resolve) => setTimeout(
+            resolve, Math.min(2000, arrivalFailures.length * 200)));
+        }
         throw error;
       }
+      core.markArrival(record.booking, now, actor, body.shopCode);
+      arrivalFailures = [];
     },
     async checkin(now, _body, actor) {
+      await ensureLocked(now);
       trial((b) => core.checkIn(b, now, actor));
-      record.invoice = config.mode === 'live'
+      commitInvoice(config.mode === 'live'
         ? await adapter.cancelInvoice(record.paymentHash, { amountCkb: record.booking.depositCkb })
-        : await adapter.cancelInvoice(record.invoice);
+        : await adapter.cancelInvoice(record.invoice));
       core.checkIn(record.booking, now, actor);
     },
     async cancel(now, _body, actor) {
       trial((b) => core.earlyCancel(b, now, actor));
-      record.invoice = config.mode === 'live'
+      commitInvoice(config.mode === 'live'
         ? await adapter.cancelInvoice(record.paymentHash, { amountCkb: record.booking.depositCkb })
-        : await adapter.cancelInvoice(record.invoice);
+        : await adapter.cancelInvoice(record.invoice));
       core.earlyCancel(record.booking, now, actor);
     },
     async dispute(now, _body, actor) {
+      await ensureLocked(now);
       core.dispute(record.booking, now, actor);
     },
     async resolve(now, body, actor) {
       if (!['shop', 'customer'].includes(body.winner)) throw new Error('winner must be customer or shop');
       const winner = body.winner;
       trial((b) => core.resolveDispute(b, winner, now, actor));
-      record.invoice = winner === 'shop'
+      commitInvoice(winner === 'shop'
         ? (config.mode === 'live'
           ? await adapter.settleInvoice(record.paymentHash, record.preimageHex, { amountCkb: record.booking.depositCkb })
           : await adapter.settleInvoice(record.invoice, record.preimageHex))
         : (config.mode === 'live'
           ? await adapter.cancelInvoice(record.paymentHash, { amountCkb: record.booking.depositCkb })
-          : await adapter.cancelInvoice(record.invoice));
+          : await adapter.cancelInvoice(record.invoice)));
       core.resolveDispute(record.booking, winner, now, actor);
     },
     async 'confirm-noshow'(now, _body, actor) {
+      await ensureLocked(now);
       core.confirmNoShow(record.booking, now, actor);
     },
     async expire(now, _body, actor) {
       trial((b) => core.expire(b, now, actor));
-      if (record.invoice && ['Open', 'Received'].includes(record.invoice.status)) {
-        record.invoice = config.mode === 'live'
+      if (record.invoice?.status === 'Paid') {
+        throw new Error('invoice already Paid: use reconcile, not expire');
+      }
+      if (record.invoice && ['Open', 'Received', 'Expired'].includes(record.invoice.status)) {
+        commitInvoice(config.mode === 'live'
           ? await adapter.cancelInvoice(record.paymentHash, { amountCkb: record.booking.depositCkb })
-          : await adapter.cancelInvoice(await adapter.expireInvoice(record.invoice));
+          : await adapter.cancelInvoice(await adapter.expireInvoice(record.invoice)));
       }
       core.expire(record.booking, now, actor);
     },
     async 'release-arrival'(now, _body, actor) {
       trial((b) => core.releaseArrivalProof(b, now, actor));
-      record.invoice = config.mode === 'live'
+      commitInvoice(config.mode === 'live'
         ? await adapter.cancelInvoice(record.paymentHash, { amountCkb: record.booking.depositCkb })
-        : await adapter.cancelInvoice(record.invoice);
+        : await adapter.cancelInvoice(record.invoice));
       core.releaseArrivalProof(record.booking, now, actor);
     },
     async settle(now, _body, actor) {
+      await ensureLocked(now);
       trial((b) => core.settleNoShow(b, now, actor));
-      record.invoice = config.mode === 'live'
+      commitInvoice(config.mode === 'live'
         ? await adapter.settleInvoice(record.paymentHash, record.preimageHex, { amountCkb: record.booking.depositCkb })
-        : await adapter.settleInvoice(record.invoice, record.preimageHex);
+        : await adapter.settleInvoice(record.invoice, record.preimageHex));
       core.settleNoShow(record.booking, now, actor);
+    },
+    async 'cancel-open'(now, _body, actor) {
+      trial((b) => core.cancelOpen(b, now, actor));
+      if (record.invoice && ['Open', 'Received'].includes(record.invoice.status)) {
+        commitInvoice(config.mode === 'live'
+          ? await adapter.cancelInvoice(record.paymentHash, { amountCkb: record.booking.depositCkb })
+          : await adapter.cancelInvoice(record.invoice));
+      }
+      core.cancelOpen(record.booking, now, actor);
+    },
+    async reconcile(now, _body, actor) {
+      const invoice = await refreshInvoice();
+      if (!invoice) throw new Error('no invoice to reconcile');
+      core.reconcileTerminal(record.booking, invoice.status, now, actor);
     },
   };
   const actionRoles = {
-    lock: 'customer', 'demo-pay': 'customer', 'confirm-lock': 'customer',
+    lock: 'customer', 'demo-pay': 'customer', 'confirm-lock': ROLES,
     arrive: 'customer', cancel: 'customer', dispute: 'customer',
-    checkin: 'shop', 'confirm-noshow': 'shop',
+    checkin: 'shop', 'confirm-noshow': 'shop', 'cancel-open': 'shop',
     resolve: 'operator', settle: 'operator', reset: 'operator',
-    expire: 'operator', 'release-arrival': 'operator',
+    expire: 'operator', 'release-arrival': 'operator', reconcile: 'operator',
   };
 
   function roleFor(req) {
@@ -324,7 +491,7 @@ export function createShowUpServer(config) {
     }
     if (size === 0) return {};
     const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    if (!parsed || typeof parsed !== 'object') throw new Error('JSON object body required');
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('JSON object body required');
     return parsed;
   }
 
@@ -339,7 +506,7 @@ export function createShowUpServer(config) {
 
     if (pathname.startsWith('/api/')) {
       try {
-        const hostHeader = (req.headers.host ?? '').split(':')[0];
+        const hostHeader = (req.headers.host ?? '').replace(/^\[(.+)\](?::\d+)?$/, '$1').split(':')[0];
         if (!isLoopback(hostHeader) && config.demoLocal) {
           return sendJson(res, 403, { error: 'demo API is loopback-only' });
         }
@@ -353,29 +520,49 @@ export function createShowUpServer(config) {
         }
         const role = roleFor(req);
         if (!role) return sendJson(res, 401, { error: 'role token required' });
+        rateLimit(role);
         if (pathname === '/api/state' && req.method === 'GET') {
+          await serialize(async () => { if (record) await ensureLocked(Date.now()); });
           return sendJson(res, 200, publicView(role));
         }
         const action = pathname.slice('/api/'.length);
         if (req.method !== 'POST' || !(action in actionRoles)) {
           return sendJson(res, 404, { error: 'not found' });
         }
-        if (role !== actionRoles[action]) {
-          return sendJson(res, 403, { error: `${actionRoles[action]} token required` });
+        const allowed = actionRoles[action];
+        if (Array.isArray(allowed) ? !allowed.includes(role) : role !== allowed) {
+          return sendJson(res, 403, { error: `${allowed} token required` });
         }
         const body = await readBody(req);
-        const now = config.mode === 'demo' && Number.isFinite(body.demoNow)
-          ? body.demoNow : Date.now();
         await serialize(async () => {
-          if (action === 'reset' && record
-            && ['Received', 'Disputed'].includes(record.booking.state)) {
-            throw new Error('cannot reset a locked/disputed booking: close it out first');
+          // now is taken inside the queue: a request that waited must not
+          // execute money movement with a pre-expiry timestamp.
+          const now = config.demoLocal && Number.isFinite(body.demoNow)
+            ? body.demoNow : Date.now();
+          const snapshot = record ? structuredClone(record) : null;
+          const failuresSnapshot = [...arrivalFailures];
+          try {
+            if (action === 'reset' && record) {
+              await refreshInvoice();
+              if (['Received', 'Disputed'].includes(record.booking.state)
+                || ['Open', 'Received'].includes(record.invoice?.status)) {
+                // Resetting here would destroy the only copy of the preimage
+                // for a live invoice the customer may still pay.
+                throw new Error('cannot reset with a live invoice: cancel/close it out first');
+              }
+            }
+            if (action === 'reset' || !record) await reset(now);
+            if (action !== 'reset') {
+              await actions[action](now, body, core.principal(role, `${role}-api`));
+            }
+            persist();
+          } catch (error) {
+            // Roll memory back to the last persisted state; money already
+            // moved at the adapter is recovered via refresh/reconcile.
+            record = snapshot;
+            arrivalFailures = failuresSnapshot;
+            throw error;
           }
-          if (action === 'reset' || !record) await reset(now);
-          if (action !== 'reset') {
-            await actions[action](now, body, core.principal(role, `${role}-api`));
-          }
-          persist();
         });
         return sendJson(res, 200, publicView(role));
       } catch (error) {

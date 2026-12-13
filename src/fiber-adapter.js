@@ -74,16 +74,21 @@ export class DemoFiberAdapter {
       amountCkb,
       paymentHash: hash,
       expirySeconds,
+      expiresAtMs: Date.now() + expirySeconds * 1000,
       status: 'Open',
     };
   }
 
-  async payHoldInvoice(invoice) {
+  async payHoldInvoice(invoice, now = Date.now()) {
+    // Idempotent on retry: a crash after payment must not wedge the flow.
+    if (invoice?.status === 'Received') return invoice;
     if (invoice?.status !== 'Open') throw new Error('only an Open invoice can be paid');
+    if (invoice.expiresAtMs && now >= invoice.expiresAtMs) throw new Error('invoice expired');
     return { ...invoice, status: 'Received' };
   }
 
   async cancelInvoice(invoice) {
+    if (invoice?.status === 'Cancelled') return invoice;
     if (!['Open', 'Received', 'Expired'].includes(invoice?.status)) {
       throw new Error('only an Open, Received or Expired invoice can be cancelled');
     }
@@ -91,12 +96,17 @@ export class DemoFiberAdapter {
   }
 
   async settleInvoice(invoice, preimage) {
+    if (invoice?.status === 'Paid') {
+      await assertPreimageMatches(preimage, invoice.paymentHash);
+      return invoice;
+    }
     if (invoice?.status !== 'Received') throw new Error('only a Received invoice can settle');
     await assertPreimageMatches(preimage, invoice.paymentHash);
     return { ...invoice, status: 'Paid' };
   }
 
   async expireInvoice(invoice) {
+    if (invoice?.status === 'Expired') return invoice;
     if (!['Open', 'Received'].includes(invoice?.status)) {
       throw new Error('only an Open or Received invoice can expire');
     }
@@ -106,13 +116,9 @@ export class DemoFiberAdapter {
 
 export class LiveFiberAdapter {
   constructor({
-    shopRpc, customerRpc, timeoutMs = 10_000,
-    shopAuthToken = null, customerAuthToken = null, currency = 'Fibt',
+    shopRpc, timeoutMs = 10_000, shopAuthToken = null, currency = 'Fibt',
   }) {
-    const endpoints = [
-      ['shopRpc', shopRpc, shopAuthToken],
-      ['customerRpc', customerRpc, customerAuthToken],
-    ];
+    const endpoints = [['shopRpc', shopRpc, shopAuthToken]];
     for (const [name, url, token] of endpoints) {
       let parsed;
       try { parsed = new URL(url); } catch { throw new Error(`${name} must be a valid URL`); }
@@ -124,8 +130,7 @@ export class LiveFiberAdapter {
       }
       const loopback = ['localhost', '127.0.0.1', '::1'].includes(parsed.hostname);
       // An unauthenticated remote RPC endpoint can move money. Remote nodes
-      // require TLS plus a per-node token; the shop token is never sent to
-      // the customer node or vice versa.
+      // require TLS plus an auth token.
       if (!loopback && (parsed.protocol !== 'https:' || !token)) {
         throw new Error(`${name} requires https and an auth token for non-local endpoints`);
       }
@@ -134,16 +139,15 @@ export class LiveFiberAdapter {
       throw new Error('timeoutMs must be an integer between 100 and 120000');
     }
     this.shopRpc = shopRpc;
-    this.customerRpc = customerRpc;
     this.timeoutMs = timeoutMs;
     this.shopAuthToken = shopAuthToken;
-    this.customerAuthToken = customerAuthToken;
     if (!['Fibt', 'Fibb', 'Fibd'].includes(currency)) throw new Error('currency must be Fibt, Fibb or Fibd');
     this.currency = currency;
     this.nextId = 1;
   }
 
   async rpc(url, method, params, token = null) {
+    const id = this.nextId++;
     let response;
     try {
       response = await fetch(url, {
@@ -152,7 +156,7 @@ export class LiveFiberAdapter {
           'content-type': 'application/json',
           ...(token ? { authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify({ jsonrpc: '2.0', id: this.nextId++, method, params: [params] }),
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params: [params] }),
         signal: AbortSignal.timeout(this.timeoutMs),
         redirect: 'error',
       });
@@ -160,15 +164,31 @@ export class LiveFiberAdapter {
       throw new Error(`FNN RPC ${method} unreachable: ${error.message}`);
     }
     if (!response.ok) throw new Error(`FNN RPC ${method} failed: HTTP ${response.status}`);
-    const text = await response.text();
-    if (text.length > 1_000_000) throw new Error(`FNN RPC ${method} response too large`);
+    let text = '';
+    if (response.body?.getReader) {
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        text += decoder.decode(value, { stream: true });
+        if (text.length > 1_000_000) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`FNN RPC ${method} response too large`);
+        }
+      }
+      text += decoder.decode();
+    } else {
+      text = await response.text();
+      if (text.length > 1_000_000) throw new Error(`FNN RPC ${method} response too large`);
+    }
     let body = null;
     try { body = JSON.parse(text); } catch { /* handled below */ }
-    if (body && body.id !== undefined && body.id !== this.nextId - 1) {
+    if (body && body.id !== undefined && body.id !== id) {
       throw new Error(`FNN RPC ${method} response id mismatch`);
     }
     if (!body || typeof body !== 'object') throw new Error(`FNN RPC ${method} returned invalid JSON`);
-    if (body.error) throw new Error(body.error.message || `FNN RPC ${method} error`);
+    if (body.error) throw new Error(`FNN RPC ${method} error (code ${body.error.code ?? 'unknown'})`);
     if (!('result' in body)) throw new Error(`FNN RPC ${method} returned no result`);
     return body.result;
   }
@@ -176,7 +196,7 @@ export class LiveFiberAdapter {
   // A node reply is not proof of money. Every transition verifies the
   // invoice the node reports: same hash, same amount, expected status.
   // Missing fields fail closed instead of being read as success.
-  assertInvoice(result, { paymentHash, amountCkb, statuses }) {
+  assertInvoice(result, { paymentHash, amountCkb, statuses, minExpirySeconds }) {
     if (!result || typeof result !== 'object') throw new Error('FNN invoice reply missing');
     const hash = result.payment_hash ?? result.paymentHash;
     if (normalizeHash256(hash) !== normalizeHash256(paymentHash)) {
@@ -188,6 +208,22 @@ export class LiveFiberAdapter {
     if (amount !== ckbToShannons(amountCkb)) throw new Error('FNN invoice amount mismatch');
     if (!statuses.includes(result.status)) {
       throw new Error(`FNN invoice status ${result.status} not in ${statuses.join('/')}`);
+    }
+    // If the node reports these, they must match what we asked for: a
+    // mainnet invoice or a ckb_hash invoice would trap or endanger funds.
+    if (result.currency !== undefined && result.currency !== this.currency) {
+      throw new Error(`FNN invoice currency ${result.currency} != ${this.currency}`);
+    }
+    const algo = result.hash_algorithm ?? result.hashAlgorithm;
+    if (algo !== undefined && algo !== 'sha256') {
+      throw new Error(`FNN invoice hash_algorithm ${algo} != sha256`);
+    }
+    if (minExpirySeconds !== undefined && result.expiry !== undefined) {
+      let expiry;
+      try { expiry = BigInt(result.expiry); } catch { throw new Error('FNN invoice expiry invalid'); }
+      if (expiry < BigInt(minExpirySeconds)) {
+        throw new Error('FNN invoice expiry shorter than requested hold');
+      }
     }
     return result;
   }
@@ -210,10 +246,11 @@ export class LiveFiberAdapter {
       params.description = text;
     }
     const result = await this.rpc(this.shopRpc, 'new_invoice', params, this.shopAuthToken);
-    this.assertInvoice(result, { paymentHash, amountCkb, statuses: ['Open'] });
+    this.assertInvoice(result, { paymentHash, amountCkb, statuses: ['Open'], minExpirySeconds: expirySeconds });
     const invoiceAddress = result.invoice_address ?? result.invoice;
-    if (typeof invoiceAddress !== 'string' || !/^fib[btd]1/.test(invoiceAddress)) {
-      throw new Error('FNN new_invoice reply has no Fiber invoice address');
+    const prefix = { Fibt: 'fibt1', Fibb: 'fibb1', Fibd: 'fibd1' }[this.currency];
+    if (typeof invoiceAddress !== 'string' || !invoiceAddress.startsWith(prefix)) {
+      throw new Error(`FNN new_invoice reply has no ${prefix} invoice address for ${this.currency}`);
     }
     return { ...result, invoiceAddress, paymentHash: normalizeHash256(paymentHash), amountCkb, status: 'Open' };
   }

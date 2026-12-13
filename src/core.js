@@ -129,7 +129,10 @@ export function lockDeposit(booking, proof, now = Date.now()) {
   requireTime(now);
   requireMonotonic(booking, now);
   if (booking.state !== STATES.OPEN) throw new Error('only open booking can lock');
-  if (now >= new Date(booking.slot).getTime()) throw new Error('slot already passed');
+  // Locking is evidence-driven (invoice Received): confirmation may land
+  // after the slot if the payer never called confirm, so the bound is
+  // expiry, not the slot. Past expiry auto-release wins.
+  if (now >= new Date(booking.expiry).getTime()) throw new Error('expired: auto-release wins');
   // Locking requires evidence from the adapter that this exact invoice, for
   // this exact amount, is Received. A bare hash proves nothing about money.
   const paymentHash = proof?.paymentHash;
@@ -277,6 +280,25 @@ export function expire(booking, now = Date.now(), actor) {
   }
   if (now < new Date(booking.expiry).getTime()) throw new Error('not expired yet');
   return move(booking, STATES.EXPIRED, 'expired', 'Invoice expired — deposit auto-released', now);
+}
+
+// Terminal reconciliation: if the invoice reached a terminal state outside
+// the normal action path (crash between adapter success and persist, node
+// expiry, external settle), the operator aligns the booking with the money
+// instead of leaving it wedged in Received/Disputed forever.
+export function reconcileTerminal(booking, invoiceStatus, now = Date.now(), actor) {
+  requireTime(now);
+  requireActor(actor, 'operator');
+  if (![STATES.OPEN, STATES.RECEIVED, STATES.DISPUTED].includes(booking.state)) {
+    throw new Error('booking already terminal');
+  }
+  const target = {
+    Paid: [STATES.SETTLED, 'settled', 'Reconciled: invoice Paid — deposit settled to shop'],
+    Cancelled: [STATES.RELEASED, 'released', 'Reconciled: invoice Cancelled — deposit released'],
+    Expired: [STATES.EXPIRED, 'expired', 'Reconciled: invoice Expired — deposit auto-released'],
+  }[invoiceStatus];
+  if (!target) throw new Error(`invoice status ${invoiceStatus} is not terminal`);
+  return move(booking, target[0], target[1], target[2], now);
 }
 
 export function monthlyLoss({ bookings, ticketUsd, noShowRate }) {
