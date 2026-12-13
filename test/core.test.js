@@ -9,6 +9,10 @@ import {
 } from '../src/fiber-adapter.js';
 
 const HASH = 'a'.repeat(64);
+const SHOP = core.principal('shop', 'shop-1');
+const CUSTOMER = core.principal('customer', 'customer-1');
+const OPERATOR = core.principal('operator', 'operator-1');
+const PROOF = { paymentHash: HASH, amountCkb: 20, status: 'Received' };
 const SLOT = '2026-12-14T10:00:00+08:00';
 const SLOT_MS = Date.parse(SLOT);
 const HOUR = 3600_000;
@@ -20,92 +24,98 @@ function fresh(overrides = {}) {
     service: 'Haircut',
     slot: SLOT,
     depositCkb: 20,
+    shopCode: 'CHAIR-7',
     now: SLOT_MS - 24 * HOUR,
     ...overrides,
   });
 }
 function locked(overrides) {
   const booking = fresh(overrides);
-  core.lockDeposit(booking, HASH, SLOT_MS - 24 * HOUR);
+  core.lockDeposit(booking, PROOF, SLOT_MS - 24 * HOUR);
   return booking;
 }
 
 test('check-in releases the deposit', () => {
   const booking = locked();
-  core.checkIn(booking, SLOT_MS);
+  core.checkIn(booking, SLOT_MS, SHOP);
   assert.equal(booking.state, 'Released');
 });
 
 test('no-show settles only after the grace period', () => {
   const booking = locked();
-  assert.throws(() => core.settleNoShow(booking, SLOT_MS), /grace/);
-  core.settleNoShow(booking, SLOT_MS + 16 * 60_000);
+  assert.throws(() => core.confirmNoShow(booking, SLOT_MS, SHOP), /grace/);
+  core.confirmNoShow(booking, SLOT_MS + 16 * 60_000, SHOP);
+  core.settleNoShow(booking, SLOT_MS + 16 * 60_000, OPERATOR);
   assert.equal(booking.state, 'Settled');
 });
 
 test('arrival proof blocks settlement; dispute pauses, then resolves', () => {
   const booking = locked();
-  core.markArrival(booking, SLOT_MS);
-  assert.throws(() => core.settleNoShow(booking, SLOT_MS + HOUR), /arrival/);
-  core.dispute(booking, SLOT_MS + HOUR);
+  core.markArrival(booking, SLOT_MS, CUSTOMER, 'CHAIR-7');
+  assert.throws(() => core.settleNoShow(booking, SLOT_MS + HOUR, OPERATOR), /arrival/);
+  core.dispute(booking, SLOT_MS + HOUR, CUSTOMER);
   assert.equal(booking.state, 'Disputed');
-  assert.throws(() => core.settleNoShow(booking, SLOT_MS + HOUR), /disputed/);
-  core.resolveDispute(booking, 'customer', SLOT_MS + 2 * HOUR);
+  assert.throws(() => core.settleNoShow(booking, SLOT_MS + HOUR, OPERATOR), /disputed/);
+  core.resolveDispute(booking, 'customer', SLOT_MS + 2 * HOUR, OPERATOR);
   assert.equal(booking.state, 'Released');
 });
 
 test('dispute can also resolve for the shop', () => {
   const booking = locked();
-  core.markArrival(booking, SLOT_MS);
-  core.dispute(booking, SLOT_MS + HOUR);
-  core.resolveDispute(booking, 'shop', SLOT_MS + 2 * HOUR);
+  core.markArrival(booking, SLOT_MS, CUSTOMER, 'CHAIR-7');
+  core.dispute(booking, SLOT_MS + HOUR, CUSTOMER);
+  core.resolveDispute(booking, 'shop', SLOT_MS + 2 * HOUR, OPERATOR);
   assert.equal(booking.state, 'Settled');
 });
 
 test('early cancel is free only strictly before the 2h window', () => {
   const booking = locked();
-  core.earlyCancel(booking, SLOT_MS - 3 * HOUR);
+  core.earlyCancel(booking, SLOT_MS - 3 * HOUR, CUSTOMER);
   assert.equal(booking.state, 'Released');
-  assert.throws(() => core.earlyCancel(locked(), SLOT_MS - 2 * HOUR), /2h window/);
-  assert.throws(() => core.earlyCancel(locked(), SLOT_MS - HOUR), /2h window/);
+  assert.throws(() => core.earlyCancel(locked(), SLOT_MS - 2 * HOUR, CUSTOMER), /2h window/);
+  assert.throws(() => core.earlyCancel(locked(), SLOT_MS - HOUR, CUSTOMER), /2h window/);
 });
 
 test('expiry auto-releases a locked or disputed deposit', () => {
   const booking = locked();
-  assert.throws(() => core.expire(booking, SLOT_MS), /not expired/);
-  core.expire(booking, Date.parse(booking.expiry) + 1);
+  assert.throws(() => core.expire(booking, SLOT_MS, OPERATOR), /not expired/);
+  core.expire(booking, Date.parse(booking.expiry) + 1, OPERATOR);
   assert.equal(booking.state, 'Expired');
 });
 
 test('settlement and dispute resolution lose to expiry', () => {
   const booking = locked();
+  core.confirmNoShow(booking, SLOT_MS + HOUR, SHOP);
   assert.throws(
-    () => core.settleNoShow(booking, Date.parse(booking.expiry) + 1),
+    () => core.settleNoShow(booking, Date.parse(booking.expiry) + 1, OPERATOR),
     /auto-release/,
   );
   const disputed = locked();
-  core.markArrival(disputed, SLOT_MS);
-  core.dispute(disputed, SLOT_MS + HOUR);
+  core.markArrival(disputed, SLOT_MS, CUSTOMER, 'CHAIR-7');
+  core.dispute(disputed, SLOT_MS + HOUR, CUSTOMER);
   assert.throws(
-    () => core.resolveDispute(disputed, 'shop', Date.parse(disputed.expiry) + 1),
+    () => core.resolveDispute(disputed, 'shop', Date.parse(disputed.expiry) + 1, OPERATOR),
     /auto-release/,
   );
 });
 
 test('arrival window and shop code are enforced', () => {
   const booking = locked({ shopCode: 'CHAIR-7' });
-  assert.throws(() => core.markArrival(booking, SLOT_MS - 24 * HOUR, 'customer', 'CHAIR-7'), /window/);
-  assert.throws(() => core.markArrival(booking, SLOT_MS, 'customer', 'wrong'), /shop code/);
-  core.markArrival(booking, SLOT_MS, 'customer', 'CHAIR-7');
-  assert.throws(() => core.markArrival(booking, SLOT_MS, 'customer', 'CHAIR-7'), /already/);
+  assert.throws(() => core.markArrival(booking, SLOT_MS - 24 * HOUR, CUSTOMER, 'CHAIR-7'), /window/);
+  assert.throws(() => core.markArrival(booking, SLOT_MS, CUSTOMER, 'wrong'), /shop code/);
+  core.markArrival(booking, SLOT_MS, CUSTOMER, 'CHAIR-7');
+  assert.throws(() => core.markArrival(booking, SLOT_MS, CUSTOMER, 'CHAIR-7'), /already/);
 });
 
 test('actor checks: only the right party may act', () => {
   const booking = locked();
-  assert.throws(() => core.checkIn(booking, SLOT_MS, 'customer'), /shop only/);
-  assert.throws(() => core.settleNoShow(booking, SLOT_MS + HOUR, 'customer'), /shop only/);
-  assert.throws(() => core.earlyCancel(booking, SLOT_MS - 3 * HOUR, 'shop'), /customer only/);
-  assert.throws(() => core.markArrival(booking, SLOT_MS, 'shop'), /customer only/);
+  assert.throws(() => core.checkIn(booking, SLOT_MS, CUSTOMER), /shop only/);
+  assert.throws(() => core.settleNoShow(booking, SLOT_MS + HOUR, SHOP), /operator only/);
+  assert.throws(() => core.earlyCancel(booking, SLOT_MS - 3 * HOUR, SHOP), /customer only/);
+  assert.throws(() => core.markArrival(booking, SLOT_MS, SHOP), /customer only/);
+  // A bare role string is not authentication.
+  assert.throws(() => core.checkIn(booking, SLOT_MS, 'shop'), /authenticated principal/);
+  assert.throws(() => core.settleNoShow(booking, SLOT_MS + HOUR, OPERATOR), /confirmation required/);
 });
 
 test('createBooking rejects past slots and nonsense policy values', () => {
@@ -115,21 +125,26 @@ test('createBooking rejects past slots and nonsense policy values', () => {
   assert.throws(() => fresh({ depositCkb: '20' }), /positive/);
   assert.throws(() => fresh({ graceMinutes: -1 }), /graceMinutes/);
   assert.throws(() => fresh({ disputeHours: 0 }), /disputeHours/);
+  assert.throws(() => fresh({ shopCode: null }), /shopCode/);
+  assert.throws(() => fresh({ shopCode: 'abc' }), /shopCode/);
 });
 
 test('lockDeposit rejects zero hash, double lock and late lock', () => {
-  assert.throws(() => core.lockDeposit(fresh(), '0'.repeat(64)), /non-zero/);
-  assert.throws(() => core.lockDeposit(fresh(), 'nope'), /sha256/);
+  assert.throws(() => core.lockDeposit(fresh(), { ...PROOF, paymentHash: '0'.repeat(64) }), /non-zero/);
+  assert.throws(() => core.lockDeposit(fresh(), { ...PROOF, paymentHash: 'nope' }), /sha256/);
+  assert.throws(() => core.lockDeposit(fresh(), HASH), /sha256/);
+  assert.throws(() => core.lockDeposit(fresh(), { ...PROOF, amountCkb: 1 }), /amount/);
+  assert.throws(() => core.lockDeposit(fresh(), { ...PROOF, status: 'Open' }), /Received/);
   const booking = locked();
-  assert.throws(() => core.lockDeposit(booking, HASH), /only open/);
-  assert.throws(() => core.lockDeposit(fresh(), HASH, SLOT_MS + 1), /passed/);
+  assert.throws(() => core.lockDeposit(booking, PROOF), /only open/);
+  assert.throws(() => core.lockDeposit(fresh(), PROOF, SLOT_MS + 1), /passed/);
 });
 
 test('dispute after the dispute window is closed', () => {
   const booking = locked();
-  core.markArrival(booking, SLOT_MS);
+  core.markArrival(booking, SLOT_MS, CUSTOMER, 'CHAIR-7');
   assert.throws(
-    () => core.dispute(booking, Date.parse(booking.disputeUntil) + 1),
+    () => core.dispute(booking, Date.parse(booking.disputeUntil) + 1, CUSTOMER),
     /closed/,
   );
 });
@@ -167,31 +182,64 @@ test('demo adapter enforces invoice state transitions', async () => {
   const received = await adapter.payHoldInvoice(invoice);
   assert.equal(received.status, 'Received');
   await assert.rejects(() => adapter.payHoldInvoice(received), /Open/);
-  assert.equal((await adapter.settleInvoice(received)).status, 'Paid');
+  await assert.rejects(() => adapter.settleInvoice(received), /preimage/);
+  await assert.rejects(() => adapter.settleInvoice(received, 'b'.repeat(64)), /does not hash/);
   assert.equal((await adapter.cancelInvoice(received)).status, 'Cancelled');
 });
 
-test('live adapter sends FNN-shaped params (hex, 0x hash, sha256, seconds)', async () => {
-  const adapter = new LiveFiberAdapter({ shopRpc: 'http://shop', customerRpc: 'http://cust' });
+test('live adapter sends FNN-shaped params and verifies node replies', async () => {
+  const adapter = new LiveFiberAdapter({ shopRpc: 'http://localhost:8227', customerRpc: 'http://localhost:8228' });
   const sent = [];
-  adapter.rpc = async (url, method, params) => { sent.push({ url, method, params }); return {}; };
-  await adapter.createHoldInvoice({ amountCkb: 20, paymentHash: HASH, expirySeconds: 3600 });
+  const invoice = {
+    invoice_address: 'fibt1demo', payment_hash: `0x${HASH}`,
+    amount: '0x77359400', status: 'Open',
+  };
+  adapter.rpc = async (url, method, params) => {
+    sent.push({ url, method, params });
+    if (method === 'new_invoice') return invoice;
+    if (method === 'get_invoice') return { ...invoice, status: adapter._status ?? 'Received' };
+    return {};
+  };
+  const created = await adapter.createHoldInvoice({ amountCkb: 20, paymentHash: HASH, expirySeconds: 3600 });
+  assert.equal(created.invoiceAddress, 'fibt1demo');
   assert.deepEqual(sent[0], {
-    url: 'http://shop',
+    url: 'http://localhost:8227',
     method: 'new_invoice',
     params: {
-      amount: '0x77359400', // 20 CKB = 2,000,000,000 shannons
+      amount: '0x77359400',
       currency: 'Fibt',
       payment_hash: `0x${HASH}`,
       hash_algorithm: 'sha256',
-      expiry: '0xe10', // 3600 seconds
+      expiry: '0xe10',
     },
   });
-  await adapter.settleInvoice(HASH, 'b'.repeat(64));
-  assert.equal(sent[1].params.payment_preimage, `0x${'b'.repeat(64)}`);
+  // The adapter never pays on the customer's behalf.
+  assert.equal(adapter.payHoldInvoice, undefined);
+  assert.throws(
+    () => adapter.assertInvoice({ ...invoice, amount: '0x1', status: 'Received' },
+      { paymentHash: HASH, amountCkb: 20, statuses: ['Received'] }),
+    /amount mismatch/,
+  );
   await assert.rejects(
     () => adapter.createHoldInvoice({ amountCkb: 20, paymentHash: HASH, expirySeconds: '2026-12-15' }),
     /seconds/,
+  );
+});
+
+test('live adapter refuses unauthenticated remote RPC and token crossover', () => {
+  assert.throws(
+    () => new LiveFiberAdapter({ shopRpc: 'https://shop.example', customerRpc: 'http://cust' }),
+    /auth token/,
+  );
+  assert.throws(
+    () => new LiveFiberAdapter({
+      shopRpc: 'http://shop.example', customerRpc: 'http://cust', shopAuthToken: 'x'.repeat(20),
+    }),
+    /https/,
+  );
+  assert.throws(
+    () => new LiveFiberAdapter({ shopRpc: 'http://user:pass@shop', customerRpc: 'http://cust' }),
+    /credentials/,
   );
 });
 
@@ -204,8 +252,9 @@ test('booking horizon and deposit precision are capped', () => {
 test('expiry instant itself belongs to auto-release', () => {
   const booking = locked();
   const expiry = Date.parse(booking.expiry);
-  assert.throws(() => core.settleNoShow(booking, expiry), /auto-release/);
-  core.expire(booking, expiry);
+  core.confirmNoShow(booking, SLOT_MS + HOUR, SHOP);
+  assert.throws(() => core.settleNoShow(booking, expiry, OPERATOR), /auto-release/);
+  core.expire(booking, expiry, OPERATOR);
   assert.equal(booking.state, 'Expired');
 });
 
@@ -230,12 +279,12 @@ test('demo adapter expires and cancels expired like the live node', async () => 
 
 test('live adapter wraps RPC params in an array and validates endpoints', async () => {
   assert.throws(() => new LiveFiberAdapter({ shopRpc: 'ftp://x', customerRpc: 'http://y' }), /http/);
-  const adapter = new LiveFiberAdapter({ shopRpc: 'http://shop', customerRpc: 'http://cust' });
+  const adapter = new LiveFiberAdapter({ shopRpc: 'http://localhost:8227', customerRpc: 'http://localhost:8228' });
   let body;
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url, options) => {
     body = JSON.parse(options.body);
-    return { ok: true, json: async () => ({ result: { status: 'Open' } }) };
+    return { ok: true, text: async () => JSON.stringify({ id: 1, result: { status: 'Open' } }) };
   };
   try {
     await adapter.getInvoice(HASH);
@@ -243,7 +292,6 @@ test('live adapter wraps RPC params in an array and validates endpoints', async 
     globalThis.fetch = originalFetch;
   }
   assert.deepEqual(body.params, [{ payment_hash: `0x${HASH}` }]);
-  await assert.rejects(() => adapter.payHoldInvoice('lnbc1xyz'), /Fiber invoice/);
   await assert.rejects(
     () => adapter.createHoldInvoice({ amountCkb: 20, paymentHash: HASH, expirySeconds: 60, description: 'x'.repeat(640) }),
     /639 bytes/,
@@ -252,24 +300,96 @@ test('live adapter wraps RPC params in an array and validates endpoints', async 
 
 test('dispute cannot settle before the slot; proof defaults to customer', () => {
   const booking = locked();
-  core.markArrival(booking, SLOT_MS - 30 * 60_000);
-  assert.throws(() => core.dispute(booking, SLOT_MS - 29 * 60_000), /grace/);
-  core.dispute(booking, SLOT_MS + HOUR);
-  assert.throws(() => core.resolveDispute(booking, 'shop', SLOT_MS), /predate/);
+  core.markArrival(booking, SLOT_MS - 30 * 60_000, CUSTOMER, 'CHAIR-7');
+  assert.throws(() => core.dispute(booking, SLOT_MS - 29 * 60_000, CUSTOMER), /grace/);
+  core.dispute(booking, SLOT_MS + HOUR, CUSTOMER);
+  assert.throws(() => core.resolveDispute(booking, 'shop', SLOT_MS, OPERATOR), /predate/);
   const stuck = locked();
-  core.markArrival(stuck, SLOT_MS);
-  assert.throws(() => core.releaseArrivalProof(stuck, SLOT_MS + HOUR), /still open/);
-  core.releaseArrivalProof(stuck, Date.parse(stuck.disputeUntil) + 1);
+  core.markArrival(stuck, SLOT_MS, CUSTOMER, 'CHAIR-7');
+  assert.throws(() => core.releaseArrivalProof(stuck, SLOT_MS + HOUR, OPERATOR), /still open/);
+  core.releaseArrivalProof(stuck, Date.parse(stuck.disputeUntil) + 1, OPERATOR);
   assert.equal(stuck.state, 'Released');
 });
 
 test('unpaid open slot can be released by the shop', () => {
   const booking = fresh();
-  core.cancelOpen(booking, SLOT_MS - HOUR);
+  core.cancelOpen(booking, SLOT_MS - HOUR, SHOP);
   assert.equal(booking.state, 'Expired');
 });
 
 test('amount rounding is never silent', () => {
   assert.throws(() => ckbToShannons(1.000000001), /8 decimals/);
   assert.throws(() => ckbToShannons(0.123456789), /8 decimals/);
+});
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { configFromEnv, createShowUpServer } from '../src/server.js';
+
+test('server API enforces role tokens and never leaks preimage or shop code', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'showup-'));
+  const stateFile = path.join(dir, 'state.json');
+  const config = configFromEnv({ SHOWUP_STATE_FILE: stateFile });
+  const { server, tokens, shopCode } = createShowUpServer(config);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const call = async (action, token, body = {}) => {
+    const response = await fetch(`${base}/api/${action}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+    return { status: response.status, data: await response.json() };
+  };
+  try {
+    assert.equal((await call('lock', null)).status, 401);
+    assert.equal((await call('lock', tokens.shop)).status, 403);
+    let view = (await call('reset', tokens.operator)).data;
+    assert.equal(view.booking.state, 'Open');
+    assert.equal(view.booking.shopCode, undefined);
+    view = (await call('lock', tokens.customer)).data;
+    assert.equal(view.booking.state, 'Open');
+    assert.equal(view.invoice.status, 'Open');
+    assert.equal((await call('confirm-lock', tokens.customer)).status, 400);
+    view = (await call('demo-pay', tokens.customer)).data;
+    view = (await call('confirm-lock', tokens.customer)).data;
+    assert.equal(view.booking.state, 'Received');
+    assert.equal((await call('reset', tokens.operator)).status, 400);
+    assert.equal(view.invoice.status, 'Received');
+    const slot = Date.parse(view.booking.slot);
+    assert.equal((await call('arrive', tokens.customer, { demoNow: slot, shopCode: 'wrong-code' })).status, 400);
+    view = (await call('arrive', tokens.customer, { demoNow: slot, shopCode })).data;
+    assert.ok(view.booking.arrivalProof);
+    view = (await call('checkin', tokens.shop, { demoNow: slot })).data;
+    assert.equal(view.booking.state, 'Released');
+    assert.equal(view.invoice.status, 'Cancelled');
+    const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.match(saved.preimageHex, /^[0-9a-f]{64}$/);
+    assert.equal(JSON.stringify(view).includes(saved.preimageHex), false);
+    assert.equal(fs.statSync(stateFile).mode & 0o777, 0o600);
+  } finally {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('server refuses live or non-loopback without credentials and state', () => {
+  assert.throws(() => configFromEnv({ SHOWUP_MODE: 'live' }), /TOKEN/);
+  assert.throws(() => configFromEnv({ HOST: '0.0.0.0' }), /TLS/);
+  assert.throws(() => configFromEnv({
+    HOST: '0.0.0.0',
+    SHOWUP_SHOP_TOKEN: 's'.repeat(20),
+    SHOWUP_CUSTOMER_TOKEN: 'c'.repeat(20),
+    SHOWUP_OPERATOR_TOKEN: 'o'.repeat(20),
+  }), /TLS/);
+  assert.throws(() => configFromEnv({
+    HOST: '0.0.0.0', SHOWUP_TLS_TERMINATED: '1',
+    SHOWUP_SHOP_TOKEN: 's'.repeat(20),
+    SHOWUP_CUSTOMER_TOKEN: 'c'.repeat(20),
+    SHOWUP_OPERATOR_TOKEN: 'o'.repeat(20),
+  }), /SHOP_CODE/);
 });
