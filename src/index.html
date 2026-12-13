@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ShowUp — paid empty chairs, honest deposits</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: Inter, system-ui, sans-serif; background: #f4efe6; color: #17231e; }
+  header { padding: 28px 5vw; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .logo { font-weight: 900; font-size: 28px; }
+  .pill { background: #173f35; color: #fff; padding: 8px 14px; border-radius: 999px; font-size: 14px; }
+  main { padding: 0 5vw 60px; }
+  .hero { display: grid; grid-template-columns: 1.2fr .8fr; gap: 28px; align-items: end; }
+  h1 { font-size: clamp(42px, 7vw, 92px); line-height: .92; margin: 10px 0; }
+  .accent { color: #d95d39; }
+  .card { background: #fff; border: 1px solid #ddd2c2; border-radius: 24px; padding: 24px; box-shadow: 0 18px 50px #0001; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; margin-top: 24px; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+  button { background: #173f35; color: #fff; border: 0; border-radius: 999px; padding: 12px 18px; cursor: pointer; font-weight: 700; }
+  button.alt { background: #d95d39; }
+  button.ghost { background: #e8e0d0; color: #17231e; }
+  button:disabled { opacity: .35; cursor: not-allowed; }
+  button:focus-visible, input:focus-visible { outline: 3px solid #d95d39; outline-offset: 2px; }
+  .state { font-size: 34px; font-weight: 900; }
+  .timeline { padding-left: 18px; }
+  .timeline li { margin: 10px 0; }
+  label { display: block; margin: 10px 0; }
+  input { width: 100%; padding: 10px; border: 1px solid #ccc; border-radius: 10px; margin-top: 4px; }
+  .muted { color: #5c6a63; }
+  .hash { font-family: monospace; word-break: break-all; font-size: 12px; }
+  @media (max-width: 800px) { .hero, .grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">ShowUp</div>
+  <div class="pill">Fiber hold invoice demo · testnet design</div>
+</header>
+<main>
+  <section class="hero">
+    <div>
+      <p>FOR BARBERS, NAIL ARTISTS, TATTOOISTS &amp; TRAINERS</p>
+      <h1>A no-show becomes a <span class="accent">paid empty chair.</span></h1>
+      <p>Customers lock a small deposit when they book. Shop confirms check-in and it releases
+      automatically. Never show up, and only then does the shop get paid.</p>
+    </div>
+    <div class="card">
+      <h2 id="slot-title">Fade Room</h2>
+      <p>Haircut · 45 min · deposit <b>20 testnet CKB</b> (no USD value)</p>
+      <div class="state" id="state" aria-live="polite">Open</div>
+      <p class="hash" id="hash">payment_hash appears after booking</p>
+      <p class="muted" id="invoice-state">invoice: not created</p>
+      <div class="actions">
+        <button id="lock">Book &amp; lock deposit</button>
+        <button id="arrive" disabled>I arrived</button>
+        <button id="checkin" disabled>Shop confirms check-in</button>
+        <button id="cancel" class="ghost" disabled>Cancel early (free)</button>
+        <button id="noshow" class="alt" disabled>Confirm no-show</button>
+        <button id="dispute" class="ghost" disabled>Shop won't confirm — dispute</button>
+        <button id="resolve" class="ghost" disabled>Operator resolves for customer</button>
+        <button id="reset" class="ghost">Reset demo</button>
+      </div>
+      <label>Shop code (demo code CHAIR-7; real shops rotate theirs — type it on arrival)
+        <input id="shopcode" value="CHAIR-7" autocomplete="off"></label>
+      <p class="muted" id="note" aria-live="polite"></p>
+      <p class="muted">Demo clock: arrival, check-in and no-show actions jump to the
+      appointment time so the full flow can be tried in seconds. The state machine
+      and its time guards are the real ones; payment runs on the labelled demo
+      adapter until the two-node testnet proof lands.</p>
+    </div>
+  </section>
+
+  <section class="grid">
+    <div class="card"><h3>1 · Lock</h3>
+      <p>Shop creates a hold invoice from a payment hash. Customer pays; funds sit in
+      Received — shop cannot take them, customer cannot claw them back.</p></div>
+    <div class="card"><h3>2 · Show up</h3>
+      <p>Arrival proof is timestamped and blocks settlement. Shop confirmation cancels
+      the invoice and releases the deposit to the customer.</p></div>
+    <div class="card"><h3>3 · No-show</h3>
+      <p>After the grace period, and only with no arrival proof, settlement reveals the
+      preimage and pays the shop.</p></div>
+  </section>
+
+  <section class="grid">
+    <div class="card">
+      <h3>No-show calculator</h3>
+      <label>Bookings / month<input id="bookings" type="number" min="0" value="400"></label>
+      <label>Ticket (USD)<input id="ticket" type="number" min="0" value="15"></label>
+      <label>No-show %<input id="rate" type="number" min="0" max="100" value="10"></label>
+      <p><b id="loss"></b></p>
+      <p class="muted">Illustrative model, not a survey.</p>
+    </div>
+    <div class="card"><h3>Trust, stated plainly</h3>
+      <p>Hold invoices lock the money; whoever holds the preimage decides release vs
+      settlement. ShowUp keeps it server-side, follows public rules, and expiry
+      auto-releases if we ever go silent.</p></div>
+    <div class="card"><h3>Timeline</h3><ul class="timeline" id="timeline"></ul></div>
+  </section>
+</main>
+
+<script type="module">
+import * as core from './core.js';
+import { DemoFiberAdapter } from './fiber-adapter.js';
+
+const adapter = new DemoFiberAdapter();
+const $ = (id) => document.getElementById(id);
+let booking;
+let invoice;
+
+function render(message) {
+  $('state').textContent = {
+    Open: 'Open — not booked yet', Received: 'Deposit locked',
+    Released: 'Released to customer', Settled: 'Settled to shop',
+    Expired: 'Expired — auto-released', Disputed: 'Disputed — settlement paused',
+  }[booking.state] ?? booking.state;
+  $('invoice-state').textContent = invoice
+    ? `invoice: ${invoice.status} (${invoice.invoice})` : 'invoice: not created';
+  $('hash').textContent = booking.paymentHash
+    ? `payment_hash ${booking.paymentHash}`
+    : 'payment_hash appears after booking';
+  const timeline = $('timeline');
+  timeline.replaceChildren(...booking.events.map((event) => {
+    const item = document.createElement('li');
+    const label = document.createElement('b');
+    label.textContent = event.label;
+    const at = document.createElement('small');
+    at.textContent = event.at;
+    item.append(label, document.createElement('br'), at);
+    return item;
+  }));
+  if (message) $('note').textContent = message;
+  $('lock').disabled = booking.state !== 'Open';
+  $('arrive').disabled = booking.state !== 'Received' || Boolean(booking.arrivalProof);
+  $('checkin').disabled = !['Received', 'Disputed'].includes(booking.state);
+  $('cancel').disabled = booking.state !== 'Received' || Boolean(booking.arrivalProof);
+  $('noshow').disabled = booking.state !== 'Received' || Boolean(booking.arrivalProof);
+  $('dispute').disabled = booking.state !== 'Received' || !booking.arrivalProof;
+  $('resolve').disabled = booking.state !== 'Disputed';
+}
+
+function reset() {
+  const slot = new Date(Date.now() + 24 * 3600_000);
+  slot.setHours(10, 0, 0, 0);
+  booking = core.createBooking({
+    id: 'demo-1', shop: 'Fade Room', service: 'Haircut',
+    slot: slot.toISOString(), depositCkb: 20, shopCode: 'CHAIR-7',
+  });
+  invoice = null;
+  preimage = null;
+  $('slot-title').textContent =
+    `Fade Room · ${slot.toLocaleDateString(undefined, { weekday: 'short' })} 10:00`;
+  render('Demo adapter ready: the state machine is real; live mode swaps in FNN RPC.');
+}
+
+// Demo preimage: 32 CSPRNG bytes held only in this page's memory, never
+// shown or sent. Production holds it server-side; the shop node only ever
+// sees payment_hash = sha256(preimage).
+let preimage = null;
+async function newPreimageHash() {
+  preimage = crypto.getRandomValues(new Uint8Array(32));
+  const digest = await crypto.subtle.digest('SHA-256', preimage);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function act(action, message) {
+  try {
+    await action();
+    render(message);
+  } catch (error) {
+    render(error.message);
+  }
+}
+const lastEventMs = () => Date.parse(booking.events.at(-1).at);
+
+$('lock').onclick = async () => {
+  try {
+    const paymentHash = await newPreimageHash();
+    const expirySeconds = Math.ceil((Date.parse(booking.expiry) - Date.now()) / 1000);
+    invoice = await adapter.createHoldInvoice({ amountCkb: 20, paymentHash, expirySeconds });
+    invoice = await adapter.payHoldInvoice(invoice);
+    core.lockDeposit(booking, paymentHash);
+    render('Deposit locked in the hold invoice. Neither side can move it alone.');
+  } catch (error) {
+    render(error.message);
+  }
+};
+// Demo clock: act as if it is appointment time (see note under the buttons).
+$('arrive').onclick = () => act(
+  () => core.markArrival(booking, Date.parse(booking.slot), 'customer', $('shopcode').value.trim()),
+  'Arrival proof recorded — settlement is now blocked.',
+);
+$('checkin').onclick = () => act(async () => {
+  core.checkIn(booking, Math.max(Date.parse(booking.slot), lastEventMs()));
+  invoice = await adapter.cancelInvoice(invoice);
+}, 'Checked in. Invoice cancelled, deposit released to the customer.');
+$('cancel').onclick = () => act(async () => {
+  core.earlyCancel(booking);
+  invoice = await adapter.cancelInvoice(invoice);
+}, 'Cancelled more than 2 hours ahead. Invoice cancelled, deposit released in full.');
+$('noshow').onclick = () => act(async () => {
+  core.settleNoShow(booking, Date.parse(booking.graceUntil) + 1);
+  invoice = await adapter.settleInvoice(invoice);
+}, 'Grace period passed in demo time. Preimage revealed, deposit settled to the shop.');
+$('dispute').onclick = () => act(
+  () => core.dispute(booking, Date.parse(booking.slot) + 3600_000),
+  'Dispute open: settlement is paused until the operator resolves it.',
+);
+$('resolve').onclick = () => act(async () => {
+  core.resolveDispute(booking, 'customer', Date.parse(booking.slot) + 2 * 3600_000);
+  invoice = await adapter.cancelInvoice(invoice);
+}, 'Operator resolved for the customer. Invoice cancelled, deposit released.');
+$('reset').onclick = reset;
+
+function calculate() {
+  try {
+    const loss = core.monthlyLoss({
+      bookings: Number($('bookings').value),
+      ticketUsd: Number($('ticket').value),
+      noShowRate: Number($('rate').value) / 100,
+    });
+    const saved = Number($('rate').value) > 4 ? core.recovered({
+      bookings: Number($('bookings').value), ticketUsd: Number($('ticket').value),
+      before: Number($('rate').value) / 100, after: 0.04,
+    }) : 0;
+    $('loss').textContent = Number($('rate').value) > 4
+      ? `About $${loss.toFixed(0)} USD / month left on empty chairs; cutting no-shows to 4% recovers about $${saved.toFixed(0)} USD / month.`
+      : `About $${loss.toFixed(0)} USD / month left on empty chairs.`;
+  } catch {
+    $('loss').textContent = 'Enter bookings ≥ 0, ticket ≥ $0 USD and a no-show rate of 0–100%.';
+  }
+}
+document.querySelectorAll('input').forEach((input) => { input.oninput = calculate; });
+reset();
+calculate();
+</script>
+</body>
+</html>
