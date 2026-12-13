@@ -1,0 +1,1 @@
+{"description":"Booking deposits for time-selling shops, locked in Fiber hold invoices: check in and the deposit releases, no-show and it settles to the shop.","engines":{"node":">=18"},"license":"MIT","name":"showup","private":true,"scripts":{"start":"node src/server.js","test":"node --test"},"type":"module","version":"0.1.0"}
