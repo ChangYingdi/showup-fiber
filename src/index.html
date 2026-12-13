@@ -47,7 +47,7 @@
     </div>
     <div class="card">
       <h2 id="slot-title">Fade Room</h2>
-      <p>Haircut · 45 min · deposit <b>20 testnet CKB</b> (no USD value)</p>
+      <p>Haircut · 45 min · deposit <b id="deposit-label">20 testnet CKB</b> (no USD value)</p>
       <div class="state" id="state" aria-live="polite">Open</div>
       <p class="hash" id="hash">payment_hash appears after booking</p>
       <p class="muted" id="invoice-state">invoice: not created</p>
@@ -56,15 +56,19 @@
         <button id="arrive" disabled>I arrived</button>
         <button id="checkin" disabled>Shop confirms check-in</button>
         <button id="cancel" class="ghost" disabled>Cancel early (free)</button>
-        <button id="noshow" class="alt" disabled>Confirm no-show</button>
+        <button id="noshow" class="alt" disabled>Shop confirms no-show</button>
+        <button id="settle" class="alt" disabled>Operator settles to shop</button>
         <button id="dispute" class="ghost" disabled>Shop won't confirm — dispute</button>
         <button id="resolve" class="ghost" disabled>Operator resolves for customer</button>
         <button id="reset" class="ghost">Reset demo</button>
       </div>
-      <label>Shop code (demo code CHAIR-7; real shops rotate theirs — type it on arrival)
-        <input id="shopcode" value="CHAIR-7" autocomplete="off"></label>
+      <label>Shop code (shown in the shop; type it on arrival)
+        <input id="shopcode" autocomplete="off" placeholder="in-shop code"></label>
+      <label>Role token (loopback demo fills this automatically; live mode: paste your shop/customer/operator token)
+        <input id="token" type="password" autocomplete="off" placeholder="role token"></label>
       <p class="muted" id="note" aria-live="polite"></p>
-      <p class="muted">Demo clock: arrival, check-in and no-show actions jump to the
+      <p class="muted">The preimage is generated and held by the server; this page
+      never sees it. Demo clock: arrival, check-in and no-show actions jump to the
       appointment time so the full flow can be tried in seconds. The state machine
       and its time guards are the real ones; payment runs on the labelled demo
       adapter until the two-node testnet proof lands.</p>
@@ -94,34 +98,52 @@
     </div>
     <div class="card"><h3>Trust, stated plainly</h3>
       <p>Hold invoices lock the money; whoever holds the preimage decides release vs
-      settlement. ShowUp keeps it server-side, follows public rules, and expiry
-      auto-releases if we ever go silent.</p></div>
+      settlement. ShowUp keeps it server-side (never in this page), follows public rules, and expiry
+      is designed to auto-release if we ever go silent.</p></div>
     <div class="card"><h3>Timeline</h3><ul class="timeline" id="timeline"></ul></div>
   </section>
 </main>
 
 <script type="module">
 import * as core from './core.js';
-import { DemoFiberAdapter } from './fiber-adapter.js';
 
-const adapter = new DemoFiberAdapter();
 const $ = (id) => document.getElementById(id);
-let booking;
-let invoice;
+let view = null;
+let demoTokens = null;
+let demoShopCode = null;
+let busy = false;
+
+async function api(action, role, body = {}) {
+  const token = demoTokens?.[role] ?? $('token').value.trim();
+  const response = await fetch(`/api/${action}`, {
+    method: action === 'state' ? 'GET' : 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    },
+    body: action === 'state' ? undefined : JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error ?? `HTTP ${response.status}`);
+  return data;
+}
 
 function render(message) {
+  const booking = view?.booking;
+  if (!booking) return;
+  $('slot-title').textContent =
+    `Fade Room · ${new Date(booking.slot).toLocaleDateString(undefined, { weekday: 'short' })} 10:00`;
   $('state').textContent = {
     Open: 'Open — not booked yet', Received: 'Deposit locked',
     Released: 'Released to customer', Settled: 'Settled to shop',
     Expired: 'Expired — auto-released', Disputed: 'Disputed — settlement paused',
   }[booking.state] ?? booking.state;
-  $('invoice-state').textContent = invoice
-    ? `invoice: ${invoice.status} (${invoice.invoice})` : 'invoice: not created';
+  $('invoice-state').textContent = view.invoice
+    ? `invoice: ${view.invoice.status} (${view.invoice.invoice})` : 'invoice: not created';
   $('hash').textContent = booking.paymentHash
     ? `payment_hash ${booking.paymentHash}`
     : 'payment_hash appears after booking';
-  const timeline = $('timeline');
-  timeline.replaceChildren(...booking.events.map((event) => {
+  $('timeline').replaceChildren(...booking.events.map((event) => {
     const item = document.createElement('li');
     const label = document.createElement('b');
     label.textContent = event.label;
@@ -131,87 +153,65 @@ function render(message) {
     return item;
   }));
   if (message) $('note').textContent = message;
-  $('lock').disabled = booking.state !== 'Open';
-  $('arrive').disabled = booking.state !== 'Received' || Boolean(booking.arrivalProof);
-  $('checkin').disabled = !['Received', 'Disputed'].includes(booking.state);
-  $('cancel').disabled = booking.state !== 'Received' || Boolean(booking.arrivalProof);
-  $('noshow').disabled = booking.state !== 'Received' || Boolean(booking.arrivalProof);
-  $('dispute').disabled = booking.state !== 'Received' || !booking.arrivalProof;
-  $('resolve').disabled = booking.state !== 'Disputed';
+  const locked = booking.state === 'Received';
+  $('lock').disabled = busy || booking.state !== 'Open';
+  $('arrive').disabled = busy || !locked || Boolean(booking.arrivalProof);
+  $('checkin').disabled = busy || !['Received', 'Disputed'].includes(booking.state);
+  $('cancel').disabled = busy || !locked || Boolean(booking.arrivalProof);
+  $('noshow').disabled = busy || !locked || Boolean(booking.arrivalProof) || Boolean(booking.noShowConfirmedAt);
+  $('settle').disabled = busy || !locked || !booking.noShowConfirmedAt;
+  $('dispute').disabled = busy || !locked || !booking.arrivalProof;
+  $('resolve').disabled = busy || booking.state !== 'Disputed';
+  $('reset').disabled = busy;
 }
 
-function reset() {
-  const slot = new Date(Date.now() + 24 * 3600_000);
-  slot.setHours(10, 0, 0, 0);
-  booking = core.createBooking({
-    id: 'demo-1', shop: 'Fade Room', service: 'Haircut',
-    slot: slot.toISOString(), depositCkb: 20, shopCode: 'CHAIR-7',
-  });
-  invoice = null;
-  preimage = null;
-  $('slot-title').textContent =
-    `Fade Room · ${slot.toLocaleDateString(undefined, { weekday: 'short' })} 10:00`;
-  render('Demo adapter ready: the state machine is real; live mode swaps in FNN RPC.');
-}
-
-// Demo preimage: 32 CSPRNG bytes held only in this page's memory, never
-// shown or sent. Production holds it server-side; the shop node only ever
-// sees payment_hash = sha256(preimage).
-let preimage = null;
-async function newPreimageHash() {
-  preimage = crypto.getRandomValues(new Uint8Array(32));
-  const digest = await crypto.subtle.digest('SHA-256', preimage);
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-async function act(action, message) {
+async function act(action, role, body, message) {
+  if (busy) return;
+  busy = true;
+  render();
   try {
-    await action();
+    view = await api(action, role, body());
     render(message);
   } catch (error) {
     render(error.message);
+  } finally {
+    busy = false;
+    render();
   }
 }
-const lastEventMs = () => Date.parse(booking.events.at(-1).at);
+const slotMs = () => Date.parse(view.booking.slot);
+const graceMs = () => Date.parse(view.booking.graceUntil);
 
 $('lock').onclick = async () => {
-  try {
-    const paymentHash = await newPreimageHash();
-    const expirySeconds = Math.ceil((Date.parse(booking.expiry) - Date.now()) / 1000);
-    invoice = await adapter.createHoldInvoice({ amountCkb: 20, paymentHash, expirySeconds });
-    invoice = await adapter.payHoldInvoice(invoice);
-    core.lockDeposit(booking, paymentHash);
-    render('Deposit locked in the hold invoice. Neither side can move it alone.');
-  } catch (error) {
-    render(error.message);
-  }
+  // Create invoice -> customer pays from their own wallet (demo-pay only
+  // simulates that external payment in demo mode) -> server verifies
+  // Received before locking.
+  await act('lock', 'customer', () => ({}), 'Invoice created — pay it from your wallet.');
+  if (view?.mode === 'demo') await act('demo-pay', 'customer', () => ({}), 'Demo payment simulated.');
+  await act('confirm-lock', 'customer', () => ({}),
+    'Deposit locked in the hold invoice. Neither side can move it alone.');
 };
-// Demo clock: act as if it is appointment time (see note under the buttons).
-$('arrive').onclick = () => act(
-  () => core.markArrival(booking, Date.parse(booking.slot), 'customer', $('shopcode').value.trim()),
-  'Arrival proof recorded — settlement is now blocked.',
-);
-$('checkin').onclick = () => act(async () => {
-  core.checkIn(booking, Math.max(Date.parse(booking.slot), lastEventMs()));
-  invoice = await adapter.cancelInvoice(invoice);
-}, 'Checked in. Invoice cancelled, deposit released to the customer.');
-$('cancel').onclick = () => act(async () => {
-  core.earlyCancel(booking);
-  invoice = await adapter.cancelInvoice(invoice);
-}, 'Cancelled more than 2 hours ahead. Invoice cancelled, deposit released in full.');
-$('noshow').onclick = () => act(async () => {
-  core.settleNoShow(booking, Date.parse(booking.graceUntil) + 1);
-  invoice = await adapter.settleInvoice(invoice);
-}, 'Grace period passed in demo time. Preimage revealed, deposit settled to the shop.');
-$('dispute').onclick = () => act(
-  () => core.dispute(booking, Date.parse(booking.slot) + 3600_000),
-  'Dispute open: settlement is paused until the operator resolves it.',
-);
-$('resolve').onclick = () => act(async () => {
-  core.resolveDispute(booking, 'customer', Date.parse(booking.slot) + 2 * 3600_000);
-  invoice = await adapter.cancelInvoice(invoice);
-}, 'Operator resolved for the customer. Invoice cancelled, deposit released.');
-$('reset').onclick = reset;
+$('arrive').onclick = () => act('arrive', 'customer',
+  () => ({ demoNow: slotMs(), shopCode: $('shopcode').value.trim() }),
+  'Arrival proof recorded — settlement is now blocked.');
+$('checkin').onclick = () => act('checkin', 'shop',
+  () => ({ demoNow: Math.max(slotMs(), Date.parse(view.booking.events.at(-1).at)) }),
+  'Checked in. Invoice cancelled, deposit released to the customer.');
+$('cancel').onclick = () => act('cancel', 'customer', () => ({}),
+  'Cancelled more than 2 hours ahead. Invoice cancelled, deposit released in full.');
+$('noshow').onclick = () => act('confirm-noshow', 'shop',
+  () => ({ demoNow: graceMs() + 1 }),
+  'Shop confirmed the no-show. The operator can now settle.');
+$('settle').onclick = () => act('settle', 'operator',
+  () => ({ demoNow: graceMs() + 2 }),
+  'Grace period passed in demo time. Preimage revealed by the server, deposit settled to the shop.');
+$('dispute').onclick = () => act('dispute', 'customer',
+  () => ({ demoNow: slotMs() + 3600_000 }),
+  'Dispute open: settlement is paused until the operator resolves it.');
+$('resolve').onclick = () => act('resolve', 'operator',
+  () => ({ demoNow: slotMs() + 2 * 3600_000, winner: 'customer' }),
+  'Operator resolved for the customer. Invoice cancelled, deposit released.');
+$('reset').onclick = () => act('reset', 'operator', () => ({}), 'Demo reset.');
 
 function calculate() {
   try {
@@ -231,9 +231,28 @@ function calculate() {
     $('loss').textContent = 'Enter bookings ≥ 0, ticket ≥ $0 USD and a no-show rate of 0–100%.';
   }
 }
-document.querySelectorAll('input').forEach((input) => { input.oninput = calculate; });
-reset();
-calculate();
+document.querySelectorAll('#bookings,#ticket,#rate').forEach((input) => { input.oninput = calculate; });
+
+(async () => {
+  try {
+    const demo = await fetch('/api/demo-tokens').then((r) => (r.ok ? r.json() : null));
+    if (demo) {
+      demoTokens = demo.tokens;
+      demoShopCode = demo.shopCode;
+      $('shopcode').value = demoShopCode;
+    }
+    view = demo ? await api('reset', 'operator', {}) : await api('state', 'customer');
+    if (view?.currency === 'Fibb') {
+      $('deposit-label').textContent = '20 CKB (mainnet, real money)';
+    }
+    render(demo
+      ? 'Loopback demo: ephemeral role tokens issued by the server; preimage stays server-side.'
+      : 'Live mode: paste a role token, then book.');
+  } catch (error) {
+    $('note').textContent = error.message;
+  }
+  calculate();
+})();
 </script>
 </body>
 </html>

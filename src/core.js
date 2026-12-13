@@ -28,7 +28,9 @@ function requireText(value, field) {
   if (typeof value !== 'string' || value.trim() === '') {
     throw new Error(`missing booking field: ${field}`);
   }
-  return value.trim();
+  const text = value.trim();
+  if (text.length > 200) throw new Error(`booking field too long: ${field}`);
+  return text;
 }
 
 function requireTime(now) {
@@ -36,7 +38,26 @@ function requireTime(now) {
   return now;
 }
 
+// Principals are issued by the authenticated server layer after it verifies
+// a role token. A bare role string is never accepted: any caller could type
+// 'operator'. The core checks the principal's role; it does not mint trust.
+const PRINCIPAL_BRAND = Symbol('showup-principal');
+export function principal(role, id) {
+  if (!['shop', 'customer', 'operator'].includes(role)) throw new Error('unknown role');
+  return Object.freeze({ role, id: requireText(id, 'principal id'), [PRINCIPAL_BRAND]: true });
+}
+function requireActor(actor, role) {
+  if (!actor || typeof actor !== 'object' || actor[PRINCIPAL_BRAND] !== true || actor.role !== role
+    || typeof actor.id !== 'string' || actor.id.trim() === '') {
+    throw new Error(`${role} only (authenticated principal required)`);
+  }
+}
+function requireMonotonic(booking, now) {
+  const last = booking.events.at(-1)?.at;
+  if (last && now < Date.parse(last)) throw new Error('event time cannot go backwards');
+}
 function move(booking, state, type, label, now) {
+  requireMonotonic(booking, now);
   booking.state = state;
   booking.events.push({ at: new Date(now).toISOString(), type, label });
   return booking;
@@ -48,7 +69,7 @@ export function createBooking({
   service,
   slot,
   depositCkb,
-  shopCode = null,
+  shopCode,
   now = Date.now(),
   graceMinutes = 15,
   disputeHours = 24,
@@ -81,12 +102,18 @@ export function createBooking({
     service: requireText(service, 'service'),
     slot: new Date(slotMs).toISOString(),
     depositCkb,
-    // Optional in-shop code the customer must enter to prove arrival, so
-    // proof cannot be faked from home. Null disables the check (demo).
-    shopCode: shopCode === null ? null : requireText(shopCode, 'shopCode'),
+    // In-shop code the customer must enter to prove arrival, so proof
+    // cannot be faked from home. Required: a booking without one would let
+    // anyone block settlement from anywhere.
+    shopCode: (() => {
+      const code = requireText(shopCode, 'shopCode');
+      if (code.length < 6) throw new Error('shopCode must be at least 6 characters');
+      return code;
+    })(),
     state: STATES.OPEN,
     paymentHash: null,
     arrivalProof: null,
+    noShowConfirmedAt: null,
     createdAt: new Date(now).toISOString(),
     graceUntil: new Date(slotMs + graceMinutes * MINUTE).toISOString(),
     disputeUntil: new Date(slotMs + disputeHours * HOUR).toISOString(),
@@ -98,20 +125,26 @@ export function createBooking({
   };
 }
 
-export function lockDeposit(booking, paymentHash, now = Date.now()) {
+export function lockDeposit(booking, proof, now = Date.now()) {
   requireTime(now);
+  requireMonotonic(booking, now);
   if (booking.state !== STATES.OPEN) throw new Error('only open booking can lock');
   if (now >= new Date(booking.slot).getTime()) throw new Error('slot already passed');
+  // Locking requires evidence from the adapter that this exact invoice, for
+  // this exact amount, is Received. A bare hash proves nothing about money.
+  const paymentHash = proof?.paymentHash;
   if (!/^[0-9a-f]{64}$/i.test(paymentHash ?? '') || /^0+$/.test(paymentHash)) {
     throw new Error('payment hash must be a non-zero sha256 hex');
   }
+  if (proof.status !== 'Received') throw new Error('invoice must be Received to lock');
+  if (proof.amountCkb !== booking.depositCkb) throw new Error('invoice amount must equal the deposit');
   booking.paymentHash = paymentHash.toLowerCase();
   return move(booking, STATES.RECEIVED, 'locked', 'Deposit locked in Fiber hold invoice', now);
 }
 
-export function checkIn(booking, now = Date.now(), actor = 'shop') {
+export function checkIn(booking, now = Date.now(), actor) {
   requireTime(now);
-  if (actor !== 'shop') throw new Error('shop only');
+  requireActor(actor, 'shop');
   if (![STATES.RECEIVED, STATES.DISPUTED].includes(booking.state)) {
     throw new Error('only locked booking can check in');
   }
@@ -122,9 +155,9 @@ export function checkIn(booking, now = Date.now(), actor = 'shop') {
   return move(booking, STATES.RELEASED, 'released', 'Checked in — deposit released to customer', now);
 }
 
-export function earlyCancel(booking, now = Date.now(), actor = 'customer') {
+export function earlyCancel(booking, now = Date.now(), actor) {
   requireTime(now);
-  if (actor !== 'customer') throw new Error('customer only');
+  requireActor(actor, 'customer');
   if (booking.state !== STATES.RECEIVED) throw new Error('only locked booking can cancel');
   if (now >= new Date(booking.slot).getTime() - FREE_CANCEL_HOURS * HOUR) {
     throw new Error('inside 2h window: shop policy applies');
@@ -132,24 +165,30 @@ export function earlyCancel(booking, now = Date.now(), actor = 'customer') {
   return move(booking, STATES.RELEASED, 'released', 'Cancelled early — deposit released', now);
 }
 
-export function markArrival(booking, now = Date.now(), actor = 'customer', shopCode = null) {
+export function markArrival(booking, now = Date.now(), actor, shopCode = null) {
   requireTime(now);
-  if (actor !== 'customer') throw new Error('customer only');
+  requireActor(actor, 'customer');
+  requireMonotonic(booking, now);
   if (booking.state !== STATES.RECEIVED) throw new Error('arrival proof needs locked deposit');
   if (booking.arrivalProof) throw new Error('arrival already recorded');
   const slotMs = new Date(booking.slot).getTime();
   if (now < slotMs - ARRIVAL_EARLY_MINUTES * MINUTE || now > new Date(booking.graceUntil).getTime()) {
     throw new Error('outside arrival window');
   }
-  if (booking.shopCode && shopCode !== booking.shopCode) throw new Error('invalid shop code');
+  const given = typeof shopCode === 'string' ? shopCode : '';
+  let diff = given.length ^ booking.shopCode.length;
+  for (let i = 0; i < Math.max(given.length, booking.shopCode.length); i += 1) {
+    diff |= (given.charCodeAt(i) || 0) ^ (booking.shopCode.charCodeAt(i) || 0);
+  }
+  if (diff !== 0) throw new Error('invalid shop code');
   booking.arrivalProof = new Date(now).toISOString();
   booking.events.push({ at: booking.arrivalProof, type: 'arrival', label: 'Customer arrival proof recorded' });
   return booking;
 }
 
-export function dispute(booking, now = Date.now(), actor = 'customer') {
+export function dispute(booking, now = Date.now(), actor) {
   requireTime(now);
-  if (actor !== 'customer') throw new Error('customer only');
+  requireActor(actor, 'customer');
   if (booking.state !== STATES.RECEIVED || !booking.arrivalProof) {
     throw new Error('dispute needs arrival proof');
   }
@@ -160,13 +199,16 @@ export function dispute(booking, now = Date.now(), actor = 'customer') {
   return move(booking, STATES.DISPUTED, 'disputed', 'Dispute window open — settlement paused', now);
 }
 
-export function resolveDispute(booking, winner, now = Date.now(), actor = 'operator') {
+export function resolveDispute(booking, winner, now = Date.now(), actor) {
   requireTime(now);
-  if (actor !== 'operator') throw new Error('operator only');
+  requireActor(actor, 'operator');
   if (booking.state !== STATES.DISPUTED) throw new Error('not disputed');
   const disputedAt = booking.events.filter((e) => e.type === 'disputed').at(-1)?.at;
   if (disputedAt && now < Date.parse(disputedAt)) throw new Error('resolution cannot predate the dispute');
   if (now >= new Date(booking.expiry).getTime()) throw new Error('expired: auto-release wins');
+  if (winner === 'shop' && now > new Date(booking.disputeUntil).getTime()) {
+    throw new Error('dispute window closed: arrival proof defaults to customer');
+  }
   if (winner === 'customer') {
     return move(booking, STATES.RELEASED, 'released', 'Dispute resolved for customer — deposit released', now);
   }
@@ -176,23 +218,40 @@ export function resolveDispute(booking, winner, now = Date.now(), actor = 'opera
   throw new Error('winner must be customer or shop');
 }
 
-export function settleNoShow(booking, now = Date.now(), actor = 'shop') {
+export function confirmNoShow(booking, now = Date.now(), actor) {
   requireTime(now);
-  if (actor !== 'shop') throw new Error('shop only');
+  requireActor(actor, 'shop');
+  requireMonotonic(booking, now);
+  if (booking.state !== STATES.RECEIVED) throw new Error('only locked booking can confirm no-show');
+  if (now <= new Date(booking.graceUntil).getTime()) throw new Error('grace period still running');
+  if (booking.arrivalProof) throw new Error('arrival proof exists');
+  if (booking.noShowConfirmedAt) throw new Error('no-show already confirmed');
+  if (now >= new Date(booking.expiry).getTime()) throw new Error('expired: auto-release wins');
+  booking.noShowConfirmedAt = new Date(now).toISOString();
+  booking.events.push({ at: booking.noShowConfirmedAt, type: 'no-show-confirmed', label: 'Shop confirmed no-show' });
+  return booking;
+}
+
+// Only the operator settles: it holds the preimage, the shop never does.
+// Settlement additionally requires the shop's no-show confirmation on file.
+export function settleNoShow(booking, now = Date.now(), actor) {
+  requireTime(now);
+  requireActor(actor, 'operator');
   if (booking.state === STATES.DISPUTED) throw new Error('disputed booking cannot settle');
   if (booking.state !== STATES.RECEIVED) throw new Error('only locked booking can settle');
+  if (booking.arrivalProof) throw new Error('arrival proof exists');
+  if (!booking.noShowConfirmedAt) throw new Error('shop no-show confirmation required');
   if (now <= new Date(booking.graceUntil).getTime()) throw new Error('grace period still running');
   if (now >= new Date(booking.expiry).getTime()) throw new Error('expired: auto-release wins');
-  if (booking.arrivalProof) throw new Error('arrival proof exists');
   return move(booking, STATES.SETTLED, 'settled', 'No-show confirmed — deposit settled to shop', now);
 }
 
 // Policy: timestamped arrival proof defaults to the customer. If the
 // dispute window closes with proof on file and no dispute filed, the
 // operator releases rather than leaving the deposit stuck until expiry.
-export function releaseArrivalProof(booking, now = Date.now(), actor = 'operator') {
+export function releaseArrivalProof(booking, now = Date.now(), actor) {
   requireTime(now);
-  if (actor !== 'operator') throw new Error('operator only');
+  requireActor(actor, 'operator');
   if (booking.state !== STATES.RECEIVED || !booking.arrivalProof) {
     throw new Error('release needs arrival proof on a locked booking');
   }
@@ -203,15 +262,16 @@ export function releaseArrivalProof(booking, now = Date.now(), actor = 'operator
   return move(booking, STATES.RELEASED, 'released', 'Arrival proof stood — deposit released', now);
 }
 
-export function cancelOpen(booking, now = Date.now(), actor = 'shop') {
+export function cancelOpen(booking, now = Date.now(), actor) {
   requireTime(now);
-  if (actor !== 'shop') throw new Error('shop only');
+  requireActor(actor, 'shop');
   if (booking.state !== STATES.OPEN) throw new Error('only open booking can be cancelled');
   return move(booking, STATES.EXPIRED, 'expired', 'Unpaid slot released', now);
 }
 
-export function expire(booking, now = Date.now()) {
+export function expire(booking, now = Date.now(), actor) {
   requireTime(now);
+  requireActor(actor, 'operator');
   if (booking.state !== STATES.RECEIVED && booking.state !== STATES.DISPUTED) {
     throw new Error('only locked booking can expire');
   }
