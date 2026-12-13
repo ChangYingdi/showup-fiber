@@ -50,40 +50,36 @@ recorded; it depends on the two-node testnet proof.
 ## 6. Technical breakdown: how it uses Fiber EN
 The shop node creates a hold invoice from `payment_hash` only
 (`hash_algorithm: sha256`, amount in shannons, expiry in seconds); the
-preimage stays on the ShowUp server and the shop never sees it. The customer pays from their own wallet; the server verifies Received (hash + amount) via `get_invoice` before locking. Check-in calls `cancel_invoice`;
+preimage stays on the ShowUp server; the shop does not see it before settlement (settling reveals it to the shop node). The customer pays from their own wallet; the server verifies Received (hash + amount) via `get_invoice` before locking. Check-in calls `cancel_invoice`;
 shop-confirmed no-show settlement is executed by the operator via `settle_invoice` (the shop never holds the preimage). Arrival proof
 (30-minute window, in-shop code) blocks settlement and opens a dispute pause
-with operator resolution. Expiry is set past the dispute window, so a silent
-operator auto-releases rather than traps funds. This conditional, time-bound
+with operator resolution. Expiry is set past the dispute window and designed to auto-release if the operator goes silent, rather than trap funds (hold bound pending Pudge measurement). This conditional, time-bound
 settlement is the product, not a generic checkout button. Known unknowns we
 will measure, not assume: how long a hold invoice can stay Received (invoice
 expiry vs TLC expiry), and inbound channel liquidity on the shop node.
 中文对照：店家节点只用 `payment_hash` 建 hold invoice（`hash_algorithm:
-sha256`、金额为 shannons、expiry 为秒数）；preimage 只留在 ShowUp 服务端，
-店家从未见过。客人付款后 invoice 进入 Received；签到调用 `cancel_invoice`；
-爽约结算经 `settle_invoice` 揭示 preimage。到店凭证（30 分钟窗口 + 店内码）
-阻止结算并开启争议暂停、由运营方裁决。expiry 设在争议窗之后，运营方沉默
-时自动释放而不是锁死资金。条件化、带时限的结算本身就是产品，不是泛收款
+sha256`、金额为 shannons、expiry 为秒数）；preimage 只留在 ShowUp 服务端，结算前店家见不到（结算时揭示给店家节点）。客人用自己的钱包付款，服务端经 `get_invoice` 核验 Received（hash+金额）后才锁定；签到调用 `cancel_invoice`；店家确认爽约后由运营方经 `settle_invoice` 揭示 preimage（店家不持有 preimage）。到店凭证（30 分钟窗口 + 店内码）
+阻止结算并开启争议暂停、由运营方裁决。expiry 设在争议窗之后，设计为运营方沉默时自动释放而不是锁死资金（hold 上限待 Pudge 实测）。条件化、带时限的结算本身就是产品，不是泛收款
 按钮。已知未知数只实测不假设：hold invoice 能在 Received 停留多久（invoice
 expiry 与 TLC expiry 取先到者）、店家节点入站通道流动性。
 
 ## 7. Trust model EN
 We do not claim trustlessness. Whoever holds the preimage decides release
 versus settlement. ShowUp holds it server-side under public rules; the shop
-never sees it. Worst case, expiry is designed to return the deposit to the customer (hold bound pending Pudge measurement).
+does not see it before settlement. Worst case, expiry is designed to return the deposit to the customer (hold bound pending Pudge measurement).
 中文对照：我们不宣称去信任。谁保管 preimage，谁决定释放还是结算。ShowUp
-按公开规则在服务端保管，店家从未见过。最坏情况到期押金退回客人。
+按公开规则在服务端保管，结算前店家见不到。最坏情况到期押金退回客人。
 
 ## 8. What's real / what's mocked EN
 Real: booking state machine with state/time guards behind a role-token
 server API (shop/customer/operator), server-side preimage custody with
 atomic state persistence, required shop code, dispute pause and resolution,
 grace/expiry rules, calculator, adapter boundary with node-reply
-verification, 29 tests, runnable demo page. The live FNN path is wired
+verification, 37 tests, runnable demo page. The live FNN path is wired
 through the same API but not yet verified on two Pudge nodes. Mocked: payment execution
 runs on a labelled demo adapter with a real SHA-256 payment hash; no
 two-node Pudge payment, public hosting or video is claimed yet.
-中文对照：真实的是带状态/时间守卫的预约状态机、角色令牌服务端 API（店家/客人/运营）、服务端 preimage 保管与原子状态持久化、必填店内码、争议暂停与裁决、宽限/到期规则、计算器、带节点回复校验的适配器边界、29 个测试与可跑的演示页；live FNN 路径已接同一 API、尚未双节点 Pudge 实证；
+中文对照：真实的是带状态/时间守卫的预约状态机、角色令牌服务端 API（店家/客人/运营）、服务端 preimage 保管与原子状态持久化、必填店内码、争议暂停与裁决、宽限/到期规则、计算器、带节点回复校验的适配器边界、37 个测试与可跑的演示页；live FNN 路径已接同一 API、尚未双节点 Pudge 实证；
 模拟的是付款执行（带标注的 demo 适配器、真 SHA-256 payment hash）；尚未
 宣称双节点 Pudge 实付、公开托管或视频。
 
