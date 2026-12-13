@@ -5,8 +5,7 @@ ShowUp is a booking-deposit product for independent barbers, nail artists,
 tattooists and trainers. A customer locks a small deposit through a Fiber
 hold invoice. Shop-confirmed check-in releases it; a confirmed no-show after
 the grace period settles it to the shop. Timestamped arrival proof blocks
-settlement if a shop refuses to confirm, and expiry auto-releases the deposit
-if the operator goes silent.
+settlement if a shop refuses to confirm, and expiry is designed to auto-release the deposit if the operator goes silent (hold bound pending Pudge measurement).
 中文对照：ShowUp 是给独立理发、美甲、纹身、私教小店的预约押金产品。客人用
 Fiber hold invoice 锁小额押金；店家确认签到后释放；宽限期后确认爽约才结算
 给店家。带时间戳的到店凭证可在店家拒绝确认时阻止结算；运营方沉默时设计为到期
@@ -51,9 +50,8 @@ recorded; it depends on the two-node testnet proof.
 ## 6. Technical breakdown: how it uses Fiber EN
 The shop node creates a hold invoice from `payment_hash` only
 (`hash_algorithm: sha256`, amount in shannons, expiry in seconds); the
-preimage stays on the ShowUp server and the shop never sees it. Customer
-payment moves the invoice to Received. Check-in calls `cancel_invoice`;
-no-show settlement reveals the preimage via `settle_invoice`. Arrival proof
+preimage stays on the ShowUp server and the shop never sees it. The customer pays from their own wallet; the server verifies Received (hash + amount) via `get_invoice` before locking. Check-in calls `cancel_invoice`;
+shop-confirmed no-show settlement is executed by the operator via `settle_invoice` (the shop never holds the preimage). Arrival proof
 (30-minute window, in-shop code) blocks settlement and opens a dispute pause
 with operator resolution. Expiry is set past the dispute window, so a silent
 operator auto-releases rather than traps funds. This conditional, time-bound
@@ -72,18 +70,20 @@ expiry 与 TLC expiry 取先到者）、店家节点入站通道流动性。
 ## 7. Trust model EN
 We do not claim trustlessness. Whoever holds the preimage decides release
 versus settlement. ShowUp holds it server-side under public rules; the shop
-never sees it. Worst case, expiry returns the deposit to the customer.
+never sees it. Worst case, expiry is designed to return the deposit to the customer (hold bound pending Pudge measurement).
 中文对照：我们不宣称去信任。谁保管 preimage，谁决定释放还是结算。ShowUp
 按公开规则在服务端保管，店家从未见过。最坏情况到期押金退回客人。
 
 ## 8. What's real / what's mocked EN
-Real: booking state machine with state and time guards (actor authentication is a server-layer gate, not yet built), arrival window and
-shop code, dispute pause and resolution, grace/expiry rules, calculator,
-adapter boundary, 26 tests, runnable demo page. Mocked: payment execution
+Real: booking state machine with state/time guards behind a role-token
+server API (shop/customer/operator), server-side preimage custody with
+atomic state persistence, required shop code, dispute pause and resolution,
+grace/expiry rules, calculator, adapter boundary with node-reply
+verification, 29 tests, runnable demo page. The live FNN path is wired
+through the same API but not yet verified on two Pudge nodes. Mocked: payment execution
 runs on a labelled demo adapter with a real SHA-256 payment hash; no
 two-node Pudge payment, public hosting or video is claimed yet.
-中文对照：真实的是带状态与时间守卫（角色鉴权是服务端闸门、尚未建成）的预约状态机、到店窗与店内码、争议暂停
-与裁决、宽限/到期规则、计算器、适配器边界、26 个测试与可跑的演示页；
+中文对照：真实的是带状态/时间守卫的预约状态机、角色令牌服务端 API（店家/客人/运营）、服务端 preimage 保管与原子状态持久化、必填店内码、争议暂停与裁决、宽限/到期规则、计算器、带节点回复校验的适配器边界、29 个测试与可跑的演示页；live FNN 路径已接同一 API、尚未双节点 Pudge 实证；
 模拟的是付款执行（带标注的 demo 适配器、真 SHA-256 payment hash）；尚未
 宣称双节点 Pudge 实付、公开托管或视频。
 
