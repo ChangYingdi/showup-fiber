@@ -137,7 +137,7 @@ test('lockDeposit rejects zero hash, double lock and late lock', () => {
   assert.throws(() => core.lockDeposit(fresh(), { ...PROOF, status: 'Open' }), /Received/);
   const booking = locked();
   assert.throws(() => core.lockDeposit(booking, PROOF), /only open/);
-  assert.throws(() => core.lockDeposit(fresh(), PROOF, SLOT_MS + 1), /passed/);
+  assert.throws(() => core.lockDeposit(fresh(), PROOF, SLOT_MS + 27 * HOUR), /auto-release/);
 });
 
 test('dispute after the dispute window is closed', () => {
@@ -181,14 +181,14 @@ test('demo adapter enforces invoice state transitions', async () => {
   await assert.rejects(() => adapter.settleInvoice(invoice), /Received/);
   const received = await adapter.payHoldInvoice(invoice);
   assert.equal(received.status, 'Received');
-  await assert.rejects(() => adapter.payHoldInvoice(received), /Open/);
+  assert.equal((await adapter.payHoldInvoice(received)).status, 'Received'); // idempotent retry
   await assert.rejects(() => adapter.settleInvoice(received), /preimage/);
   await assert.rejects(() => adapter.settleInvoice(received, 'b'.repeat(64)), /does not hash/);
   assert.equal((await adapter.cancelInvoice(received)).status, 'Cancelled');
 });
 
 test('live adapter sends FNN-shaped params and verifies node replies', async () => {
-  const adapter = new LiveFiberAdapter({ shopRpc: 'http://localhost:8227', customerRpc: 'http://localhost:8228' });
+  const adapter = new LiveFiberAdapter({ shopRpc: 'http://localhost:8227' });
   const sent = [];
   const invoice = {
     invoice_address: 'fibt1demo', payment_hash: `0x${HASH}`,
@@ -228,17 +228,17 @@ test('live adapter sends FNN-shaped params and verifies node replies', async () 
 
 test('live adapter refuses unauthenticated remote RPC and token crossover', () => {
   assert.throws(
-    () => new LiveFiberAdapter({ shopRpc: 'https://shop.example', customerRpc: 'http://cust' }),
+    () => new LiveFiberAdapter({ shopRpc: 'https://shop.example' }),
     /auth token/,
   );
   assert.throws(
     () => new LiveFiberAdapter({
-      shopRpc: 'http://shop.example', customerRpc: 'http://cust', shopAuthToken: 'x'.repeat(20),
+      shopRpc: 'http://shop.example', shopAuthToken: 'x'.repeat(20),
     }),
     /https/,
   );
   assert.throws(
-    () => new LiveFiberAdapter({ shopRpc: 'http://user:pass@shop', customerRpc: 'http://cust' }),
+    () => new LiveFiberAdapter({ shopRpc: 'http://user:pass@shop' }),
     /credentials/,
   );
 });
@@ -278,8 +278,8 @@ test('demo adapter expires and cancels expired like the live node', async () => 
 });
 
 test('live adapter wraps RPC params in an array and validates endpoints', async () => {
-  assert.throws(() => new LiveFiberAdapter({ shopRpc: 'ftp://x', customerRpc: 'http://y' }), /http/);
-  const adapter = new LiveFiberAdapter({ shopRpc: 'http://localhost:8227', customerRpc: 'http://localhost:8228' });
+  assert.throws(() => new LiveFiberAdapter({ shopRpc: 'ftp://x' }), /http/);
+  const adapter = new LiveFiberAdapter({ shopRpc: 'http://localhost:8227' });
   let body;
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url, options) => {
@@ -351,6 +351,8 @@ test('server API enforces role tokens and never leaks preimage or shop code', as
     let view = (await call('reset', tokens.operator)).data;
     assert.equal(view.booking.state, 'Open');
     assert.equal(view.booking.shopCode, undefined);
+    assert.ok(view.bookingShopCode.startsWith(shopCode)); // per-booking code, shop/operator only
+    const bookingCode = view.bookingShopCode;
     view = (await call('lock', tokens.customer)).data;
     assert.equal(view.booking.state, 'Open');
     assert.equal(view.invoice.status, 'Open');
@@ -362,7 +364,7 @@ test('server API enforces role tokens and never leaks preimage or shop code', as
     assert.equal(view.invoice.status, 'Received');
     const slot = Date.parse(view.booking.slot);
     assert.equal((await call('arrive', tokens.customer, { demoNow: slot, shopCode: 'wrong-code' })).status, 400);
-    view = (await call('arrive', tokens.customer, { demoNow: slot, shopCode })).data;
+    view = (await call('arrive', tokens.customer, { demoNow: slot, shopCode: bookingCode })).data;
     assert.ok(view.booking.arrivalProof);
     view = (await call('checkin', tokens.shop, { demoNow: slot })).data;
     assert.equal(view.booking.state, 'Released');
@@ -392,4 +394,194 @@ test('server refuses live or non-loopback without credentials and state', () => 
     SHOWUP_CUSTOMER_TOKEN: 'c'.repeat(20),
     SHOWUP_OPERATOR_TOKEN: 'o'.repeat(20),
   }), /SHOP_CODE/);
+});
+
+test('demo adapter terminal transitions are idempotent for crash retry', async () => {
+  const adapter = new DemoFiberAdapter();
+  const { createHash } = await import('node:crypto');
+  const preimage = 'b'.repeat(64);
+  const hash = createHash('sha256').update(Buffer.from(preimage, 'hex')).digest('hex');
+  const invoice = await adapter.createHoldInvoice({ amountCkb: 20, paymentHash: hash, expirySeconds: 60 });
+  const received = await adapter.payHoldInvoice(invoice);
+  const paid = await adapter.settleInvoice(received, preimage);
+  assert.equal((await adapter.settleInvoice(paid, preimage)).status, 'Paid');
+  const cancelled = await adapter.cancelInvoice(received);
+  assert.equal((await adapter.cancelInvoice(cancelled)).status, 'Cancelled');
+  await assert.rejects(() => adapter.payHoldInvoice(invoice, Date.now() + 61_000), /expired/);
+});
+
+test('reconcileTerminal aligns a wedged booking with terminal invoice', () => {
+  const booking = locked();
+  core.reconcileTerminal(booking, 'Paid', SLOT_MS + HOUR, OPERATOR);
+  assert.equal(booking.state, 'Settled');
+  assert.throws(() => core.reconcileTerminal(booking, 'Cancelled', SLOT_MS + HOUR, OPERATOR), /terminal/);
+  assert.throws(() => core.reconcileTerminal(locked(), 'Received', SLOT_MS, OPERATOR), /not terminal/);
+  assert.throws(() => core.reconcileTerminal(locked(), 'Paid', SLOT_MS, SHOP), /operator only/);
+});
+
+test('live adapter rejects currency/hash-algorithm/address network mismatch', async () => {
+  const adapter = new LiveFiberAdapter({ shopRpc: 'http://localhost:8227' });
+  const base = { payment_hash: `0x${HASH}`, amount: '0x77359400', status: 'Open' };
+  assert.throws(() => adapter.assertInvoice({ ...base, currency: 'Fibb' },
+    { paymentHash: HASH, amountCkb: 20, statuses: ['Open'] }), /currency/);
+  assert.throws(() => adapter.assertInvoice({ ...base, hash_algorithm: 'ckb_hash' },
+    { paymentHash: HASH, amountCkb: 20, statuses: ['Open'] }), /hash_algorithm/);
+  adapter.rpc = async () => ({ ...base, invoice_address: 'fibb1mainnet' });
+  await assert.rejects(
+    () => adapter.createHoldInvoice({ amountCkb: 20, paymentHash: HASH, expirySeconds: 60 }),
+    /fibt1/,
+  );
+});
+
+test('config gates mainnet, dead customer RPC, weak tokens and shop code', () => {
+  assert.throws(() => configFromEnv({ SHOWUP_CURRENCY: 'Fibb' }), /MAINNET/);
+  assert.equal(configFromEnv({ SHOWUP_CURRENCY: 'Fibb', SHOWUP_ALLOW_MAINNET: '1' }).currency, 'Fibb');
+  assert.throws(() => configFromEnv({ SHOWUP_CUSTOMER_RPC: 'http://x' }), /never pays/);
+  assert.throws(() => configFromEnv({
+    SHOWUP_MODE: 'live', SHOWUP_SHOP_RPC: 'http://localhost:8227',
+    SHOWUP_SHOP_TOKEN: 's'.repeat(19), SHOWUP_CUSTOMER_TOKEN: 'c'.repeat(20),
+    SHOWUP_OPERATOR_TOKEN: 'o'.repeat(20), SHOWUP_SHOP_CODE: 'CHAIR-77',
+    SHOWUP_STATE_FILE: '/tmp/showup-state.json',
+  }), /20\+ chars/);
+  assert.throws(() => configFromEnv({
+    SHOWUP_MODE: 'live', SHOWUP_SHOP_RPC: 'http://localhost:8227',
+    SHOWUP_SHOP_TOKEN: 's'.repeat(20), SHOWUP_CUSTOMER_TOKEN: 'c'.repeat(20),
+    SHOWUP_OPERATOR_TOKEN: 'o'.repeat(20), SHOWUP_SHOP_CODE: 'short',
+    SHOWUP_STATE_FILE: '/tmp/showup-state.json',
+  }), /8\+ chars/);
+});
+
+test('server reset cannot destroy a live invoice; cancel-open closes it', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'showup-'));
+  const config = configFromEnv({ SHOWUP_STATE_FILE: path.join(dir, 'state.json') });
+  const { server, tokens } = createShowUpServer(config);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const call = async (action, token) => {
+    const response = await fetch(`${base}/api/${action}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: '{}',
+    });
+    return { status: response.status, data: await response.json() };
+  };
+  try {
+    await call('reset', tokens.operator);
+    let view = (await call('lock', tokens.customer)).data;
+    assert.equal(view.invoice.status, 'Open');
+    // Unpaid but live invoice: reset would lose the preimage.
+    assert.equal((await call('reset', tokens.operator)).status, 400);
+    view = (await call('cancel-open', tokens.shop)).data;
+    assert.equal(view.booking.state, 'Expired');
+    assert.equal(view.invoice.status, 'Cancelled');
+    assert.equal((await call('reset', tokens.operator)).status, 200);
+    // Reconcile aligns booking with a terminal invoice.
+    await call('lock', tokens.customer);
+    await call('demo-pay', tokens.customer);
+    view = (await call('confirm-lock', tokens.customer)).data;
+    assert.equal(view.booking.state, 'Received');
+    assert.equal((await call('reconcile', tokens.operator)).status, 400); // not terminal
+  } finally {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('paid-but-unconfirmed deposit still locks and settles (no evasion)', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'showup-'));
+  const config = configFromEnv({ SHOWUP_STATE_FILE: path.join(dir, 'state.json') });
+  const { server, tokens } = createShowUpServer(config);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const call = async (action, token, body = {}) => {
+    const response = await fetch(`${base}/api/${action}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+    return { status: response.status, data: await response.json() };
+  };
+  try {
+    let view = (await call('reset', tokens.operator)).data;
+    const slot = Date.parse(view.booking.slot);
+    await call('lock', tokens.customer);
+    await call('demo-pay', tokens.customer);
+    // Customer never confirms; shop confirms no-show after grace anyway.
+    view = (await call('confirm-noshow', tokens.shop, { demoNow: slot + 16 * 60_000 })).data;
+    assert.equal(view.booking.state, 'Received');
+    assert.ok(view.booking.noShowConfirmedAt);
+    view = (await call('settle', tokens.operator, { demoNow: slot + 17 * 60_000 })).data;
+    assert.equal(view.booking.state, 'Settled');
+    assert.equal(view.invoice.status, 'Paid');
+  } finally {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('correct shop code is never locked out by failed guesses', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'showup-'));
+  const config = configFromEnv({ SHOWUP_STATE_FILE: path.join(dir, 'state.json') });
+  const { server, tokens } = createShowUpServer(config);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const call = async (action, token, body = {}) => {
+    const response = await fetch(`${base}/api/${action}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+    return { status: response.status, data: await response.json() };
+  };
+  try {
+    let view = (await call('reset', tokens.operator)).data;
+    const code = view.bookingShopCode;
+    const slot = Date.parse(view.booking.slot);
+    await call('lock', tokens.customer);
+    await call('demo-pay', tokens.customer);
+    await call('confirm-lock', tokens.shop); // any role may confirm with evidence
+    for (let i = 0; i < 5; i += 1) {
+      assert.equal((await call('arrive', tokens.customer,
+        { demoNow: slot, shopCode: 'wrong-code' })).status, 400);
+    }
+    view = (await call('arrive', tokens.customer, { demoNow: slot, shopCode: code })).data;
+    assert.ok(view.booking.arrivalProof);
+  } finally {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('persist failure rolls memory back to last persisted state', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'showup-'));
+  const config = configFromEnv({ SHOWUP_STATE_FILE: path.join(dir, 'state.json') });
+  const { server, tokens } = createShowUpServer(config);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const call = async (action, token, body = {}) => {
+    const response = await fetch(`${base}/api/${action}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+    return { status: response.status, data: await response.json() };
+  };
+  try {
+    let view = (await call('reset', tokens.operator)).data;
+    const code = view.bookingShopCode;
+    const slot = Date.parse(view.booking.slot);
+    await call('lock', tokens.customer);
+    await call('demo-pay', tokens.customer);
+    await call('confirm-lock', tokens.customer);
+    fs.rmSync(dir, { recursive: true, force: true });
+    assert.equal((await call('arrive', tokens.customer,
+      { demoNow: slot, shopCode: code })).status, 400);
+    const state = await fetch(`${base}/api/state`, {
+      headers: { authorization: `Bearer ${tokens.customer}` },
+    }).then((r) => r.json());
+    assert.equal(state.booking.arrivalProof, null);
+  } finally {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
