@@ -17,7 +17,7 @@ full ticket on a no-show, and cannot take card pre-authorisations — first
 narrative market Southeast Asia, where small shops take bookings over chat
 apps and have no deposit tool. Illustrative model (not a survey): 400
 bookings/month × $15 USD ticket × 10% no-show ≈ $600 USD/month lost; cutting
-no-shows to 4% recovers ≈ $360 USD/month. Pricing hypothesis: $9 USD/month flat per shop — a fraction of the recovered amount, which is the
+no-shows to 4% recovers ≈ $360 USD/month. Conservative case at a 4% baseline: ≈ $240 USD/month lost, cutting to 2% recovers ≈ $120 USD/month; the 10% rate is an assumption, not a sourced figure. Pricing hypothesis: $9 USD/month flat per shop — a fraction of the recovered amount, which is the
 PMF test. Acquisition: zero-hardware booking link/QR the shop pastes into
 chat or prints for the counter, customers book in the browser with no app
 install, and a free no-show calculator as the top-of-funnel tool, seeded
@@ -25,7 +25,7 @@ through barber and nail-artist communities.
 中文对照：目标用户是 1–5 椅独立小店——卖固定时段、爽约即全额损失、又收不
 了信用卡预授权；首发叙事市场放东南亚，小店普遍用聊天软件接单、没有押金
 工具。测算模型（非调研）：月 400 单 × 客单 $15 USD × 爽约 10% ≈ 月亏
-$600 USD；压到 4% 月挽回约 $360 USD。收费设想每店月费 $9 USD 一口价，
+$600 USD；压到 4% 月挽回约 $360 USD。保守情形（基线 4%）月亏约 $240 USD、压到 2% 挽回约 $120 USD；10% 是假设、非有来源实测率。收费设想每店月费 $9 USD 一口价，
 只是挽回额的零头，这正是 PMF 要验证的点。获客：零硬件预约链接/二维码，
 店家贴进聊天软件或印在柜台，客人浏览器打开即约、不装 App；免费爽约计算器
 做引流入口，靠理发/美甲社群冷启动。
@@ -52,14 +52,14 @@ The shop node creates a hold invoice from `payment_hash` only
 (`hash_algorithm: sha256`, amount in shannons, expiry in seconds); the
 preimage stays on the ShowUp server; the shop does not see it before settlement (settling reveals it to the shop node). The customer pays from their own wallet; the server verifies Received (hash + amount) via `get_invoice` before locking. Check-in calls `cancel_invoice`;
 shop-confirmed no-show settlement is executed by the operator via `settle_invoice` (the shop never holds the preimage). Arrival proof
-(30-minute window, in-shop code) blocks settlement and opens a dispute pause
-with operator resolution. Expiry is set past the dispute window and designed to auto-release if the operator goes silent, rather than trap funds (hold bound pending Pudge measurement). This conditional, time-bound
+(window opens 30 minutes before the slot, closes at grace end; in-shop code) blocks settlement and opens a dispute pause
+with operator resolution. Expiry is set past the dispute window and designed to auto-release if the operator goes silent, rather than trap funds (hold bound pending Pudge measurement). Today there is no expiry scheduler: expire/reconcile are operator actions, and how the node itself behaves at expiry is part of what the Pudge proof must measure. This conditional, time-bound
 settlement is the product, not a generic checkout button. Known unknowns we
 will measure, not assume: how long a hold invoice can stay Received (invoice
 expiry vs TLC expiry), and inbound channel liquidity on the shop node.
 中文对照：店家节点只用 `payment_hash` 建 hold invoice（`hash_algorithm:
-sha256`、金额为 shannons、expiry 为秒数）；preimage 只留在 ShowUp 服务端，结算前店家见不到（结算时揭示给店家节点）。客人用自己的钱包付款，服务端经 `get_invoice` 核验 Received（hash+金额）后才锁定；签到调用 `cancel_invoice`；店家确认爽约后由运营方经 `settle_invoice` 揭示 preimage（店家不持有 preimage）。到店凭证（30 分钟窗口 + 店内码）
-阻止结算并开启争议暂停、由运营方裁决。expiry 设在争议窗之后，设计为运营方沉默时自动释放而不是锁死资金（hold 上限待 Pudge 实测）。条件化、带时限的结算本身就是产品，不是泛收款
+sha256`、金额为 shannons、expiry 为秒数）；preimage 只留在 ShowUp 服务端，结算前店家见不到（结算时揭示给店家节点）。客人用自己的钱包付款，服务端经 `get_invoice` 核验 Received（hash+金额）后才锁定；签到调用 `cancel_invoice`；店家确认爽约后由运营方经 `settle_invoice` 揭示 preimage（店家不持有 preimage）。到店凭证（预约前 30 分钟至宽限期结束的窗口 + 店内码）
+阻止结算并开启争议暂停、由运营方裁决。expiry 设在争议窗之后，设计为运营方沉默时自动释放而不是锁死资金（hold 上限待 Pudge 实测）。当前没有 expiry 调度器：expire/reconcile 是运营方动作，节点到期时的实际行为正是 Pudge 实证要测的。条件化、带时限的结算本身就是产品，不是泛收款
 按钮。已知未知数只实测不假设：hold invoice 能在 Received 停留多久（invoice
 expiry 与 TLC expiry 取先到者）、店家节点入站通道流动性。
 
