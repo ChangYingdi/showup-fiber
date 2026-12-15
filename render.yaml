@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: showup-fiber-demo
+    runtime: node
+    plan: free
+    buildCommand: "true"
+    startCommand: npm start
+    healthCheckPath: /
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: SHOWUP_MODE
+        value: demo
+      - key: SHOWUP_TLS_TERMINATED
+        value: "1"
+      - key: SHOWUP_CURRENCY
+        value: Fibt
+      - key: SHOWUP_STATE_FILE
+        value: /tmp/showup-state.json
+      - key: SHOWUP_SHOP_TOKEN
+        generateValue: true
+      - key: SHOWUP_CUSTOMER_TOKEN
+        generateValue: true
+      - key: SHOWUP_OPERATOR_TOKEN
+        generateValue: true
+      - key: SHOWUP_SHOP_CODE
+        generateValue: true
