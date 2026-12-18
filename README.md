@@ -8,10 +8,12 @@ check-in, and forfeit it on a confirmed no-show (or a dispute resolved for the s
 invoice 锁小额押金，店家确认签到后释放，确认爽约或争议裁决店家胜诉时才赔给店家。
 
 > **Status, stated up front:** the booking state machine, authenticated server
-> API and demo flow in this repo are real and tested (37 tests). Two-node
-> Pudge testnet payment, public hosting and a demo video are **not done yet**
-> and are not claimed anywhere below. The live FNN path is wired through the
-> same API but remains unverified until that two-node spike passes.
+> API and demo flow in this repo are real and tested (37 tests). A two-node
+> Pudge testnet hold-invoice spike was run on 2026-12-15: 1h/16h holds ended
+> `Failed` and released far later than nominal expiry, 24h/48h holds were
+> still `Inflight` at last read (2026-12-18) — so instant auto-release on
+> expiry is **not claimed** anywhere below. Public hosting and a demo video
+> are submission steps in progress and are not claimed as live here.
 
 ## Run the demo
 
@@ -164,9 +166,10 @@ token>`; `GET /api/state` returns the caller's role-scoped view.
   `0x`-prefixed hashes and expiry in seconds, per the Fiber docs. Remote RPC
   endpoints require HTTPS plus an auth token. Mainnet (`Fibb`) additionally
   requires `SHOWUP_ALLOW_MAINNET=1`.
-- **Not claimed yet:** two-node Pudge testnet payment, hosted deployment,
-  demo video, multi-shop/multi-booking tenancy. Those are submission gates,
-  not hidden mocks.
+- **Not claimed:** instant auto-release on hold expiry (the Pudge spike
+  showed late release), mainnet payment, hosted deployment or demo video
+  until their links are published in the submission, multi-shop/multi-booking
+  tenancy. Those are stated limits, not hidden mocks.
 
 ## Layout
 
