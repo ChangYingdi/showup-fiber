@@ -15,7 +15,12 @@ import { fileURLToPath } from 'node:url';
 import * as core from './core.js';
 import { DemoFiberAdapter, LiveFiberAdapter, sha256Hex } from './fiber-adapter.js';
 
-const root = path.dirname(fileURLToPath(import.meta.url));
+// import.meta.url is undefined when a bundler emits CommonJS (Netlify
+// Functions); fall back to the working directory so init never crashes.
+const modulePath = (() => {
+  try { return fileURLToPath(import.meta.url); } catch { return null; }
+})();
+const root = modulePath ? path.dirname(modulePath) : process.cwd();
 const types = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -604,7 +609,7 @@ export function createShowUpServer(config) {
   return { server, tokens, shopCode };
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (modulePath && process.argv[1] === modulePath) {
   const config = configFromEnv();
   const { server, tokens, shopCode } = createShowUpServer(config);
   server.listen(config.port, config.host, () => {
