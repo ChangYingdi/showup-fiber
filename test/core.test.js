@@ -130,13 +130,14 @@ test('createBooking rejects past slots and nonsense policy values', () => {
 });
 
 test('lockDeposit rejects zero hash, double lock and late lock', () => {
-  assert.throws(() => core.lockDeposit(fresh(), { ...PROOF, paymentHash: '0'.repeat(64) }), /non-zero/);
-  assert.throws(() => core.lockDeposit(fresh(), { ...PROOF, paymentHash: 'nope' }), /sha256/);
-  assert.throws(() => core.lockDeposit(fresh(), HASH), /sha256/);
-  assert.throws(() => core.lockDeposit(fresh(), { ...PROOF, amountCkb: 1 }), /amount/);
-  assert.throws(() => core.lockDeposit(fresh(), { ...PROOF, status: 'Open' }), /Received/);
+  const now = SLOT_MS - 24 * HOUR;
+  assert.throws(() => core.lockDeposit(fresh(), { ...PROOF, paymentHash: '0'.repeat(64) }, now), /non-zero/);
+  assert.throws(() => core.lockDeposit(fresh(), { ...PROOF, paymentHash: 'nope' }, now), /sha256/);
+  assert.throws(() => core.lockDeposit(fresh(), HASH, now), /sha256/);
+  assert.throws(() => core.lockDeposit(fresh(), { ...PROOF, amountCkb: 1 }, now), /amount/);
+  assert.throws(() => core.lockDeposit(fresh(), { ...PROOF, status: 'Open' }, now), /Received/);
   const booking = locked();
-  assert.throws(() => core.lockDeposit(booking, PROOF), /only open/);
+  assert.throws(() => core.lockDeposit(booking, PROOF, now), /only open/);
   assert.throws(() => core.lockDeposit(fresh(), PROOF, SLOT_MS + 27 * HOUR), /auto-release/);
 });
 
